@@ -3,7 +3,7 @@
 // @author       Yufan Wang
 // @license      MIT
 // @namespace    prominence-chan/fcl
-// @version      2026-12-26.5
+// @version      2026-12-26.7
 // @description  Florent Code League: denser match history (unrated run folding) and ladder, bot versions on match rows, win rate by map / vs-team / turret / matchup stats, and a sprint tournament predictor. Uses the site's own styling.
 // @match        https://code.florent.vc/*
 // @updateURL    https://raw.githubusercontent.com/marble-agent/comp-userscripts/fcl/fcl-script.user.js
@@ -23,8 +23,6 @@
     const GAMES_CONC = 8;              // match-games requests in flight at once
     const POLL_MS = 20 * 1000;         // new-match poll while a stats page is open and the tab is visible
     const POLL_LIVE_MS = 6 * 1000;     // ...while one of our matches is queued/running
-    const BOOK_MIN_GAMES = 3;          // auto-flag (opp, oppVer, map) as book after this many identical losses
-    const BOOK_TURNS = 1000;
     const H2H_WINDOW = 7 * 864e5;
     const FIELD_H2H_SPAN = 7 * 864e5;
     const FIELD_H2H_TTL = 3 * 36e5;
@@ -88,7 +86,7 @@
         try { localStorage.setItem(key, JSON.stringify(val)); } catch { }
     }
 
-    const settings = Object.assign({
+    const settings = {
         foldRuns: true,
         statsScope: 'latest',
         statsKind: 'all',
@@ -103,14 +101,10 @@
         predFrom: 16,
         predLive: true,
         predVer: '',
-        hideBook: true,
-        bookManual: {},   // 'oppId|map' -> true (force book) / false (never book)
-    }, loadJSON(LS + 'settings', {}));
-    if (!settings.bookManual || typeof settings.bookManual !== 'object') settings.bookManual = {};
-    // 2026-12-01.1 shipped this toggle as `hideBooks`: carry an explicit "include" choice over
-    if ('hideBooks' in settings) {
-        if (settings.hideBooks === false && !('hideBook' in (loadJSON(LS + 'settings', {}) || {}))) settings.hideBook = false;
-        delete settings.hideBooks;
+    };
+    const savedSettings = loadJSON(LS + 'settings', {});
+    for (const key of Object.keys(settings)) {
+        if (Object.prototype.hasOwnProperty.call(savedSettings ?? {}, key)) settings[key] = savedSettings[key];
     }
     const saveSettings = () => saveJSON(LS + 'settings', settings);
 
@@ -711,7 +705,7 @@
         return new Map(rows.map(r => [r.teamId, r]));
     }
 
-    // Keep API names intact for filters, grouping, challenges and book overrides.
+    // Keep API names intact for filters, grouping and challenges.
     // battlecode.Map in the editor's proto3 schema. Only read the outer
     // message: tile/core bytes can contain arbitrary field-like sequences.
     const MODES = ['Standard', 'Economy', 'Capture the flag', 'Blood Moon', 'Gift Run'];
@@ -1218,8 +1212,10 @@
         return el;
     }
 
+    const isPlainClick = ev => ev.button === 0 && !ev.metaKey && !ev.ctrlKey && !ev.shiftKey && !ev.altKey;
+
     function spaNav(href, ev) {
-        if (ev && (ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey || ev.button !== 0)) return;
+        if (ev && !isPlainClick(ev)) return;
         if (ev) ev.preventDefault();
         history.pushState({}, '', href);
         window.dispatchEvent(new PopStateEvent('popstate'));
@@ -1229,7 +1225,7 @@
     const setText = (el, txt) => { if (el.textContent !== txt) el.textContent = txt; };
     const setAttr = (el, k, v) => { if (v == null) { if (el.hasAttribute(k)) el.removeAttribute(k); } else if (el.getAttribute(k) !== v) el.setAttribute(k, v); };
 
-    // Class strings copied verbatim from the site's own components (shadcn table, headings, filter pills, inputs)
+    // Class strings copied verbatim from the site's own components (shadcn table, headings, inputs)
     const CLS = {
         tableWrap: 'border rounded-md overflow-x-auto',
         table: 'w-full caption-bottom text-xs',
@@ -1248,9 +1244,6 @@
         wrapRow: 'flex flex-wrap items-start gap-3',
         ctlRow: 'flex flex-wrap items-center gap-2',
         select: 'h-7 rounded-md border border-input bg-background px-2 py-1 text-xs',
-        pill: 'self-start inline-flex items-center gap-1 text-[10px] px-2 py-0.5 rounded-full border transition-colors',
-        pillOff: 'border-border text-muted-foreground/60 hover:text-muted-foreground hover:border-border/80',
-        pillOn: 'border-primary/50 bg-primary/10 text-primary font-medium',
         empty: 'text-sm text-muted-foreground py-4',
         link: 'hover:underline',
         ver: 'text-muted-foreground/60 ml-0.5',
@@ -1289,16 +1282,6 @@
                 if (String(current) === String(v)) o.selected = true;
                 return o;
             }));
-    }
-
-    function pillToggle(label, on, onToggle, title) {
-        const b = h('button', {
-            type: 'button',
-            title: title || null,
-            class: `${CLS.pill} ${on ? CLS.pillOn : CLS.pillOff}`,
-            onclick: () => onToggle(),
-        }, label);
-        return b;
     }
 
     const emptyMsg = txt => h('p', { class: CLS.empty }, txt);
@@ -1545,35 +1528,9 @@
             res: won ? 1 : 0,
             cond: game.winCondition || null,
             turns: game.turnsPlayed ?? null,
-            oppTi: sideTitanium(game, isA ? 'b' : 'a'),
             myT: cleanTurrets(myTurrets),
             oppT: cleanTurrets(oppTurrets),
         };
-    }
-
-    // Final titanium for one side, if the games payload carries it (titaniumA / teamBTitanium / stats.a.titanium ...)
-    function keySide(k) {
-        if (/(?:A|_a)$/.test(k) || /^(?:team)?A[A-Z_]/.test(k) || /^(?:team_?)?a$/i.test(k)) return 'a';
-        if (/(?:B|_b)$/.test(k) || /^(?:team)?B[A-Z_]/.test(k) || /^(?:team_?)?b$/i.test(k)) return 'b';
-        return null;
-    }
-    function sideTitanium(game, side) {
-        if (!game || typeof game !== 'object') return null;
-        const num = v => (typeof v === 'number' && Number.isFinite(v)) ? v : null;
-        for (const [k, v] of Object.entries(game)) {
-            if (/titan/i.test(k) && num(v) != null && keySide(k.replace(/titanium/i, '')) === side) return v;
-        }
-        for (const [k, v] of Object.entries(game)) {
-            if (!v || typeof v !== 'object' || /^turrets/.test(k)) continue;
-            if (keySide(k) === side) {
-                for (const [k2, v2] of Object.entries(v)) if (/titan/i.test(k2) && num(v2) != null) return v2;
-            }
-            for (const [k2, v2] of Object.entries(v)) {
-                if (keySide(k2) !== side || !v2 || typeof v2 !== 'object') continue;
-                for (const [k3, v3] of Object.entries(v2)) if (/titan/i.test(k3) && num(v3) != null) return v3;
-            }
-        }
-        return null;
     }
 
     function cleanTurrets(obj) {
@@ -1760,115 +1717,22 @@
         return target == null ? rs : rs.filter(r => r.oppVer === target);
     }
 
-    // ---------------------------------------------------------------- Book (hardcoded build order) detection
-    // Some opponents play a fixed build on some maps that we always lose; those games say nothing about the matchup.
-    // Auto rule per (opponent, opponent version, map), pooled over all our versions:
-    //   - exact (when the games payload carries final titanium): >= BOOK_MIN_GAMES games, all lost, the opponent's
-    //     final titanium identical in every game;
-    //   - otherwise: >= BOOK_MIN_GAMES games, all lost on titanium_collected at turn BOOK_TURNS (went the distance).
-    // Once one version of that opponent is flagged on a map, its other versions on the same map are flagged too when
-    // every game there still fits the pattern (any count): the build survived the re-upload.
-    // Manual overrides (settings.bookManual, 'oppId|map'): true = always book (all versions), false = never book.
-    const isBookLoss = r => r.res === 0 && r.cond === 'titanium_collected' && (r.turns ?? 0) >= BOOK_TURNS;
-    const bookKey = (opp, map) => opp + '|' + map;
-    let bookMemo = null;
-    function bookState() {
-        const mk = JSON.stringify(settings.bookManual || {});
-        if (bookMemo && bookMemo.rev === stats.rev && bookMemo.mk === mk) return bookMemo;
-        const groups = new Map();
-        for (const r of stats.recs) {
-            if (!r.opp || !r.map) continue;
-            const k = bookKey(r.opp, r.map);
-            let g = groups.get(k);
-            if (!g) groups.set(k, (g = { opp: r.opp, map: r.map, oppName: r.oppName, all: [], byVer: new Map() }));
-            if (r.oppName) g.oppName = r.oppName;
-            g.all.push(r);
-            const vk = r.oppVer ?? 'null';
-            let arr = g.byVer.get(vk);
-            if (!arr) g.byVer.set(vk, (arr = []));
-            arr.push(r);
-        }
-        const ids = new Set(), flags = [], byOpp = new Map(), byMap = new Map(), byMid = new Map(), suppressed = [];
-        const mark = (g, rs, f) => {
-            for (const r of rs) {
-                ids.add(r.id);
-                const m = byMid.get(r.mid) || { w: 0, l: 0 };
-                if (r.res) m.w++; else m.l++;
-                byMid.set(r.mid, m);
-            }
-            flags.push(f);
-            if (!byOpp.has(g.opp)) byOpp.set(g.opp, new Set());
-            byOpp.get(g.opp).add(g.map);
-            if (!byMap.has(g.map)) byMap.set(g.map, []);
-            byMap.get(g.map).push(f);
-        };
-        const exactTi = rs => rs.length && rs.every(r => r.oppTi != null && r.res === 0) && rs.every(r => r.oppTi === rs[0].oppTi) ? rs[0].oppTi : null;
-        // titanium known for every game -> it alone decides (exact); otherwise the went-the-distance heuristic
-        const hasTi = rs => rs.every(r => r.oppTi != null);
-        for (const [k, g] of groups) {
-            const man = settings.bookManual?.[k];
-            if (man === false) { suppressed.push({ opp: g.opp, oppName: g.oppName, map: g.map, n: g.all.length }); continue; }
-            if (man === true) {
-                mark(g, g.all, { opp: g.opp, oppName: g.oppName, map: g.map, ver: null, n: g.all.length, src: 'manual', signal: 'marked by hand' });
-                continue;
-            }
-            const anchors = [], anchorTi = new Set();
-            for (const [vk, rs] of g.byVer) {
-                if (rs.length < BOOK_MIN_GAMES) continue;
-                const ti = exactTi(rs);
-                if (ti != null) { anchors.push([vk, rs, `opp titanium ${ti} every game`]); anchorTi.add(ti); }
-                else if (!hasTi(rs) && rs.every(isBookLoss)) anchors.push([vk, rs, `lost on titanium at turn ${BOOK_TURNS}`]);
-            }
-            if (!anchors.length) continue;
-            const anchored = new Set(anchors.map(a => a[0]));
-            for (const [vk, rs, signal] of anchors) {
-                mark(g, rs, { opp: g.opp, oppName: g.oppName, map: g.map, ver: vk === 'null' ? null : vk, n: rs.length, src: 'auto', signal });
-            }
-            for (const [vk, rs] of g.byVer) {
-                if (anchored.has(vk)) continue;
-                const ti = exactTi(rs);
-                if (hasTi(rs) ? ti != null && (anchorTi.has(ti) || rs.every(isBookLoss)) : rs.every(isBookLoss)) {
-                    mark(g, rs, { opp: g.opp, oppName: g.oppName, map: g.map, ver: vk === 'null' ? null : vk, n: rs.length, src: 'auto', signal: 'same pattern on a newer/older upload' });
-                }
-            }
-        }
-        flags.sort((a, b) => String(a.oppName || a.opp).localeCompare(String(b.oppName || b.opp)) || a.map.localeCompare(b.map) || (Number(b.ver) || 0) - (Number(a.ver) || 0));
-        return (bookMemo = { rev: stats.rev, mk, ids, flags, byOpp, byMap, byMid, suppressed });
-    }
-    // recs -> { keep, excl }: book games removed when settings.hideBook is on
-    function bookSplit(recs) {
-        if (!settings.hideBook || !recs.length) return { keep: recs, excl: [] };
-        const { ids } = bookState();
-        if (!ids.size) return { keep: recs, excl: [] };
-        const keep = [], excl = [];
-        for (const r of recs) (ids.has(r.id) ? excl : keep).push(r);
-        return { keep, excl };
-    }
     const provisionalNote = recs => recs.some(r => r.provisional) ? 'provisional (event status unknown)' : '';
-    const bookNote = n => n ? `excl. ${n} book game${n === 1 ? '' : 's'}` : '';
-    const bookMapsFor = oppId => (settings.hideBook && bookState().byOpp.get(oppId)) || new Set();
-    const flagLabel = f => `${f.oppName || String(f.opp).slice(0, 8)}${f.ver != null ? ` v${f.ver}` : ''}`;
 
     function vsRecs(oppId, list, ver = ourVer()) {
         const all = list || stats.recs;
         const now = Date.now();
         const rs = all.filter(r => r.opp === oppId && (ver == null || r.ver === ver) && now - r.t < H2H_WINDOW);
-        const latest = filterOppLatest(rs, oppId);
-        const { keep, excl } = bookSplit(latest);
-        const out = keep === latest ? [...latest] : keep;
-        out.excl = excl.length;
-        out.exclRecs = excl;
-        return out;
+        return filterOppLatest(rs, oppId);
     }
 
-    // opp -> recs (our version `ver`, their latest version, last 7d) for every opponent at once; book games removed
-    // (count per opponent in .excl). Memoized: the ladder repaints on every match-cache update.
+    // Memoize current head-to-head games because the ladder repaints on every match-cache update.
     let teamVerRev = 0;
     let vsIndexMemo = null;
     function vsIndex(ver = ourVer(), list = stats.recs) {
         const now = Date.now();
         const key = list === stats.recs
-            ? [stats.rev, ver, settings.hideBook ? 1 : 0, JSON.stringify(settings.bookManual || {}), teamVerRev, Math.floor(now / 60e3)].join('|')
+            ? [stats.rev, ver, teamVerRev, Math.floor(now / 60e3)].join('|')
             : null;
         if (key && vsIndexMemo?.key === key) return vsIndexMemo.by;
         const by = new Map();
@@ -1878,11 +1742,9 @@
             if (!arr) by.set(r.opp, (arr = []));
             arr.push(r);
         }
-        by.excl = new Map();
         for (const [opp, rs] of by) {
-            const { keep, excl } = bookSplit(filterOppLatest(rs, opp));
-            if (excl.length) by.excl.set(opp, excl.length);
-            if (keep.length) by.set(opp, keep); else by.delete(opp);
+            const latest = filterOppLatest(rs, opp);
+            if (latest.length) by.set(opp, latest); else by.delete(opp);
         }
         if (key) vsIndexMemo = { key, by };
         return by;
@@ -1931,12 +1793,6 @@
     }
 
     function leastDataMaps(oppId, pool, count = GAMES_PER_MATCH) {
-        // book maps are a known loss with nothing to learn: only use them if the pool can't fill the series otherwise
-        const book = bookMapsFor(oppId);
-        if (book.size) {
-            const rest = pool.filter(m => !book.has(m));
-            if (rest.length >= count) pool = rest;
-        }
         const counts = {}, last = {};
         for (const r of vsRecs(oppId)) {
             counts[r.map] = (counts[r.map] || 0) + 1;
@@ -1952,8 +1808,7 @@
     function hasFullMapCoverage(oppId, pool) {
         if (!pool?.length) return false;
         const have = new Set(vsRecs(oppId).map(r => r.map));
-        const book = bookMapsFor(oppId);
-        return pool.every(m => have.has(m) || book.has(m));
+        return pool.every(m => have.has(m));
     }
     // ---------------------------------------------------------------- Run folding & Match row rendering
     const isUnrated = m => m.rated === false || (m.rated == null && m.triggeredBy === 'unrated');
@@ -2411,17 +2266,14 @@
         if (!teamId || teamId === myTeamId) return { text: '', title: null, muted: true };
         const rs = idx.get(teamId) || [];
         const mn = rs.length ? mapNormWR(rs) : null;
-        const nb = idx.excl?.get(teamId) || 0;
-        const bookMaps = nb ? [...bookMapsFor(teamId)].sort() : [];
-        const bookLine = nb ? `\n${bookNote(nb)} (${bookMaps.map(mapLabel).join(', ')})` : '';
-        if (!mn) return { text: '–', title: (nb ? 'Only book games vs their current bot on our active bot (7d)' : 'No games vs their current bot on our active bot (7d)') + bookLine, muted: true };
+        if (!mn) return { text: '–', title: 'No games vs their current bot on our active bot (7d)', muted: true };
         const ov = rs[0]?.oppVer;
         return {
             text: pct(mn.wr),
             muted: false,
             title: `map-normalized ${pct(mn.wr)} (raw ${pct(mn.raw)}), ${mn.n} games over ${mn.maps} maps, last 7d`
                 + `${ourVer() != null ? `, us v${ourVer()}` : ''}${ov != null ? ` vs v${ov}` : ''}\n`
-                + mn.byMap.map(m => `${mapLabel(m.map)}: ${pct(m.wr)} (${m.n})`).join('\n') + bookLine
+                + mn.byMap.map(m => `${mapLabel(m.map)}: ${pct(m.wr)} (${m.n})`).join('\n')
                 + (provisionalNote(rs) ? '\n' + provisionalNote(rs) : ''),
         };
     }
@@ -2443,10 +2295,6 @@
             }, 'vs');
         }
         if (anchorTh.nextElementSibling !== th) anchorTh.after(th);
-        let nb = 0;
-        for (const n of idx.excl?.values() || []) nb += n;
-        setAttr(th, 'title', 'Map-normalized win rate vs this team: our active bot vs their latest bot, last 7 days'
-            + (nb ? `; ${bookNote(nb)} (toggle on the Matches page)` : ''));
 
         for (const tr of [...tbody.rows]) {
             const nat = nativeCells(tr);
@@ -2581,46 +2429,15 @@
         );
     }
 
-    // excluded book recs -> Map(map -> { n, who: Set('Team vN') })
-    function bookInfoOf(excl) {
-        const m = new Map();
-        for (const r of excl || []) {
-            let b = m.get(r.map);
-            if (!b) m.set(r.map, (b = { n: 0, who: new Set() }));
-            b.n++;
-            b.who.add(`${r.oppName || String(r.opp).slice(0, 8)}${r.oppVer != null ? ` v${r.oppVer}` : ''}`);
-        }
-        return m;
-    }
-
-    // rows: [{ map, s }]; bookInfo (optional): maps with excluded book games get a muted "book −N" tag + tooltip,
-    // and maps whose games were all book still get a row so nothing disappears silently.
-    function mapTable(rows, bookInfo) {
-        const all = [...rows];
-        if (bookInfo) for (const map of bookInfo.keys()) if (!rows.some(r => r.map === map)) all.push({ map, s: null });
+    function mapTable(rows) {
         return dataTable(
             [{ label: 'Map' }, { label: 'WR', num: true }, { label: 'Games', num: true }],
-            all.map(({ map, s }) => {
-                const b = bookInfo?.get(map);
-                const bookTxt = b ? `book vs ${[...b.who].join(', ')}: ${b.n} game${b.n === 1 ? '' : 's'} excluded` : null;
-                const title = [s?.raw != null ? `raw ${pct(s.raw)}${s.opps ? `, ${s.opps} opponents` : ''}` : null, bookTxt].filter(Boolean).join('\n') || null;
-                return {
-                    cells: [b ? h('span', {}, mapLabel(map), h('span', { class: CLS.ver, title: bookTxt }, ` book −${b.n}`)) : mapLabel(map), s ? pct(s.wr) : '–', s ? s.n : 0],
-                    title,
-                };
-            }),
+            rows.map(({ map, s }) => ({
+                cells: [mapLabel(map), pct(s.wr), s.n],
+                title: s.raw != null ? `raw ${pct(s.raw)}${s.opps ? `, ${s.opps} opponents` : ''}` : null,
+            })),
         );
     }
-
-    const bookPill = onChange => {
-        const b = pillToggle('hide book maps', !!settings.hideBook, () => {
-            settings.hideBook = !settings.hideBook;
-            saveSettings();
-            b.className = `${CLS.pill} ${settings.hideBook ? CLS.pillOn : CLS.pillOff}`;
-            onChange();
-        }, 'Exclude games on maps where an opponent plays a hardcoded build we always lose (auto-detected, overridable on the Matches page)');
-        return b;
-    };
 
     function byMapRows(recs, normalize = true) {
         return [...groupBy(recs, r => [r.map])]
@@ -2699,39 +2516,37 @@
             const tMeta = h('span', { class: CLS.meta });
             tc.ctl.append(tMeta);
             function paintTurrets() {
-                let list = data.recs, nExcl = 0;
-                if (isOwn) { const sp = bookSplit(list); list = sp.keep; nExcl = sp.excl.length; }
+                let list = data.recs;
                 if (settings.turretKind !== 'all') list = list.filter(r => r.kind === settings.turretKind);
                 list = list.slice(0, settings.turretWindow || 50);
-                setText(tMeta, [list.length ? `${list.length} games` : '', bookNote(nExcl), provisionalNote(list)].filter(Boolean).join(', '));
+                setText(tMeta, [list.length ? `${list.length} games` : '', provisionalNote(list)].filter(Boolean).join(', '));
                 tc.body.replaceChildren(list.length ? turretTable(list) : emptyMsg(data.loading ? 'Loading…' : 'No turret data.'));
             }
 
             // Win rate by map (own) / us vs them by map (opponent)
             const mc = nativeCard(refCard, isOwn ? 'Win rate by map' : `Us vs ${teamName} by map`);
             const mMeta = h('span', { class: CLS.meta });
-            mc.ctl.append(bookPill(() => { mapsSig = ''; paintMaps(); paintTurrets(); paintMatchups(); }), mMeta);
+            mc.ctl.append(mMeta);
             let mapsSig = '';
             function paintMaps() {
-                const sig = [stats.rev, settings.statsScope, settings.statsKind, settings.hideBook, JSON.stringify(settings.bookManual), stats.busy && stats.total ? 1 : 0, data.loading, data.recs.length, teamVerRev].join('|');
+                const sig = [stats.rev, settings.statsScope, settings.statsKind, stats.busy && stats.total ? 1 : 0, data.loading, data.recs.length, teamVerRev].join('|');
                 if (sig === mapsSig) return;
                 mapsSig = sig;
                 if (isOwn) {
-                    const { keep: list, excl } = bookSplit(statsScope(stats.recs));
+                    const list = statsScope(stats.recs);
                     const rows = byMapRows(list);
                     const ov = ourVer();
-                    setText(mMeta, [list.length ? `${settings.statsScope === 'latest' && ov != null ? `v${ov}, ` : ''}${list.length} games, opponent/map normalized` : '', bookNote(excl.length), provisionalNote(list)].filter(Boolean).join(', '));
-                    mc.body.replaceChildren(rows.length || excl.length ? mapTable(rows, bookInfoOf(excl)) : emptyMsg(stats.busy ? 'Loading…' : 'No games yet.'));
+                    setText(mMeta, [list.length ? `${settings.statsScope === 'latest' && ov != null ? `v${ov}, ` : ''}${list.length} games, opponent/map normalized` : '', provisionalNote(list)].filter(Boolean).join(', '));
+                    mc.body.replaceChildren(rows.length ? mapTable(rows) : emptyMsg(stats.busy ? 'Loading…' : 'No games yet.'));
                     return;
                 }
                 const rs = vsRecs(teamId);
                 const mn = mapNormWR(rs);
-                const exclRecs = rs.exclRecs || [];
-                if (mn || exclRecs.length) {
-                    const ov = ourVer(), tv = (rs[0] || exclRecs[0])?.oppVer;
+                if (mn) {
+                    const ov = ourVer(), tv = rs[0]?.oppVer;
                     setText(mc.titleEl, `Us vs ${teamName} by map`);
-                    setText(mMeta, [`${ov != null ? `v${ov}` : 'us'} vs ${tv != null ? `v${tv}` : 'them'}, 7d: ${mn ? `${pct(mn.wr)} map-normalized, ${mn.n} games` : 'only book games'}`, bookNote(exclRecs.length), provisionalNote(rs)].filter(Boolean).join(', '));
-                    mc.body.replaceChildren(mapTable(mn ? mn.byMap.map(m => ({ map: m.map, s: { wr: m.wr, n: m.n } })) : [], bookInfoOf(exclRecs)));
+                    setText(mMeta, [`${ov != null ? `v${ov}` : 'us'} vs ${tv != null ? `v${tv}` : 'them'}, 7d: ${pct(mn.wr)} map-normalized, ${mn.n} games`, provisionalNote(rs)].filter(Boolean).join(', '));
+                    mc.body.replaceChildren(mapTable(mn.byMap.map(m => ({ map: m.map, s: m }))));
                     return;
                 }
                 const rows = byMapRows(data.recs);
@@ -2751,9 +2566,7 @@
             function paintMatchups() {
                 const cut = Date.now() - (WINDOWS[settings.matchupSpan] || WINDOWS['24h']);
                 const byOpp = new Map();
-                // Book filtering affects map scores only. Gift Run is already removed from both totals.
-                const bookMid = isOwn && settings.hideBook ? bookState().byMid : null;
-                let nExcl = 0, provisional = false;
+                let provisional = false;
                 for (const m of data.matches) {
                     if (m.status !== 'complete' || parseTs(m.completedAt || m.createdAt) < cut) continue;
                     const isA = m.teamAId === teamId;
@@ -2765,14 +2578,13 @@
                     const myS = isA ? score.a : score.b;
                     const opS = isA ? score.b : score.a;
                     const cur = byOpp.get(oppId) || { id: oppId, name: isA ? m.teamBName : m.teamAName, w: 0, l: 0, mw: 0, ml: 0 };
-                    const bk = bookMid?.get(m.id);
-                    cur.w += Math.max(0, myS - (bk?.w || 0)); cur.l += Math.max(0, opS - (bk?.l || 0));
-                    if (bk) nExcl += bk.w + bk.l;
+                    cur.w += myS;
+                    cur.l += opS;
                     if (myS > opS) cur.mw++;
                     else if (opS > myS) cur.ml++;
                     byOpp.set(oppId, cur);
                 }
-                setText(uMeta, [bookNote(nExcl), provisional ? 'provisional (event status unknown)' : ''].filter(Boolean).join(', '));
+                setText(uMeta, provisional ? 'provisional (event status unknown)' : '');
                 const rows = [...byOpp.values()].map(x => ({ ...x, n: x.w + x.l, wr: (x.w + x.l) ? x.w / (x.w + x.l) : 0, rank: lmap.get(x.id)?.rank ?? 9999 })).filter(x => x.n > 0 || x.mw + x.ml > 0);
                 if (settings.matchupSort === 'wr') rows.sort((a, b) => a.wr - b.wr || b.n - a.n);
                 else if (settings.matchupSort === 'games') rows.sort((a, b) => b.n - a.n || a.rank - b.rank);
@@ -2991,7 +2803,6 @@
                 ['12h', 'last 12h'], ['24h', 'last 24h'], ['7d', 'last 7 days'], ['all', 'all loaded (14d)'],
             ], settings.statsScope || 'latest', v => { settings.statsScope = v; saveSettings(); paint(); }),
             selectEl([['all', 'all kinds'], ['rated', 'rated'], ['unrated', 'unrated']], settings.statsKind || 'all', v => { settings.statsKind = v; saveSettings(); paint(); }),
-            bookPill(() => paint(true)),
         );
         const titleEl = h('h2', { class: CLS.h2 }, 'Statistics');
         const body = h('div', { class: CLS.wrapRow }, emptyMsg('Loading…'));
@@ -3005,68 +2816,32 @@
 
         const block = (label, node) => h('div', { class: 'flex flex-col gap-0.5 min-w-0' }, h('span', { class: CLS.label }, label), node);
 
-        // Detected/manual book maps + manual override (mark / unmark a team+map)
-        function bookBlock() {
-            const B = bookState();
-            const setMan = (opp, map, v) => {
-                const k = bookKey(opp, map);
-                if (v === undefined) delete settings.bookManual[k]; else settings.bookManual[k] = v;
-                saveSettings();
-                paint(true);
-            };
-            const btn = (label, fn, title) => h('button', { type: 'button', class: `${CLS.pill} ${CLS.pillOff}`, title: title || null, onclick: fn }, label);
-            const rows = B.flags.map(f => [
-                teamLink(f.opp, f.oppName),
-                f.ver != null ? `v${f.ver}` : (f.src === 'manual' ? 'all' : '?'),
-                mapLabel(f.map),
-                f.n,
-                h('span', { class: CLS.mut }, f.signal),
-                f.src === 'manual'
-                    ? btn('unmark', () => setMan(f.opp, f.map, undefined), 'Remove the manual mark (auto-detection applies again)')
-                    : btn('not book', () => setMan(f.opp, f.map, false), 'Never treat this team+map as book'),
-            ]);
-            for (const x of B.suppressed) rows.push([teamLink(x.opp, x.oppName), 'all', mapLabel(x.map), x.n, h('span', { class: CLS.mut }, 'never book (manual)'), btn('reset', () => setMan(x.opp, x.map, undefined), 'Back to auto-detection')]);
-            // manual add: any opponent / map we have games on
-            const opps = new Map(), maps = new Set();
-            for (const r of stats.recs) { if (r.opp) opps.set(r.opp, r.oppName || r.opp.slice(0, 8)); if (r.map) maps.add(r.map); }
-            const oppSel = selectEl([['', 'team…'], ...[...opps].sort((a, b) => String(a[1]).localeCompare(String(b[1])))], '', () => { });
-            const mapSel = selectEl([['', 'map…'], ...[...maps].sort().map(m => [m, mapLabel(m)])], '', () => { });
-            const add = h('div', { class: CLS.ctlRow }, oppSel, mapSel,
-                btn('mark as book', () => { if (oppSel.value && mapSel.value) setMan(oppSel.value, mapSel.value, true); }, 'Treat every game vs this team on this map as book'));
-            const tbl = rows.length
-                ? dataTable([{ label: 'Team' }, { label: 'Bot' }, { label: 'Map' }, { label: 'Games', num: true }, { label: 'Signal' }, { label: '' }], rows)
-                : emptyMsg('No book maps detected.');
-            return block(`Book maps${settings.hideBook ? ' (excluded)' : ' (shown, not excluded)'}`, h('div', { class: CLS.section }, tbl, add));
-        }
-
         function paint(forceRepaint) {
             const isPair = !!pair;
             const syncing = !isPair && !!stats.busy && stats.total > 0;
-            const sig = [isPair ? pair.key : '', stats.rev, settings.statsScope, settings.statsKind, settings.hideBook, JSON.stringify(settings.bookManual), syncing ? `${stats.done}/${stats.total}` : '', ourVer()].join('|');
+            const sig = [isPair ? pair.key : '', stats.rev, settings.statsScope, settings.statsKind, syncing ? `${stats.done}/${stats.total}` : '', ourVer()].join('|');
             if (!forceRepaint && sig === lastSig) return;
             lastSig = sig;
             ctl.style.display = isPair ? 'none' : '';
             setText(titleEl, isPair ? `Statistics: ${pair.teamName} vs ${pair.oppName}` : 'Statistics');
-            // book games only exist for our own games; pair view filters them too when we are the left team
-            const split = isPair ? (pair.aId === stats.teamId ? bookSplit(pair.recs) : { keep: pair.recs, excl: [] }) : bookSplit(statsScope(stats.recs));
-            const recs = split.keep;
+            const recs = isPair ? pair.recs : statsScope(stats.recs);
             const ov = ourVer();
-            const bn = [bookNote(split.excl.length), provisionalNote(recs)].filter(Boolean).join(', ');
+            const note = provisionalNote(recs);
             if (syncing) setText(meta, `syncing games ${stats.done}/${stats.total}`);
-            else if (!recs.length) setText(meta, bn);
+            else if (!recs.length) setText(meta, note);
             else {
                 const s = isPair ? mapNormWR(recs) : normWR(recs);
                 setText(meta, `${pct(s.wr)} ${isPair ? 'map-normalized' : 'normalized'} win rate, raw ${pct(s.raw)}, ${s.n} games`
                     + (!isPair && s.opps ? `, ${s.opps} opponents` : '')
                     + (!isPair && settings.statsScope === 'latest' && ov != null ? `, v${ov}` : '')
-                    + (bn ? `, ${bn}` : ''));
+                    + (note ? `, ${note}` : ''));
             }
             if (!recs.length) {
-                body.replaceChildren(emptyMsg(syncing ? 'Loading match games…' : 'No games in this scope.'), ...(isPair ? [] : [bookBlock()]));
+                body.replaceChildren(emptyMsg(syncing ? 'Loading match games…' : 'No games in this scope.'));
                 return;
             }
             const parts = [];
-            parts.push(block('By map', mapTable(byMapRows(recs, !isPair), bookInfoOf(split.excl))));
+            parts.push(block('By map', mapTable(byMapRows(recs, !isPair))));
             const vsT = aggregateTurrets(recs, 'oppT').filter(t => t.builtGames > 0).sort((a, b) => a.wr - b.wr);
             if (vsT.length) parts.push(block('Vs enemy turret', dataTable(
                 [{ label: 'Turret' }, { label: 'WR', num: true }, { label: 'Games', num: true }],
@@ -3087,7 +2862,6 @@
             }
             const facts = gameFacts(recs);
             if (facts.length) parts.push(block('Games', dataTable([{ label: 'Metric' }, { label: 'Value' }], facts)));
-            if (!isPair) parts.push(bookBlock());
             body.replaceChildren(...parts);
         }
 
@@ -3185,7 +2959,7 @@
         }
     }
 
-    // ---------------------------------------------------------------- Tournament Predictor (/predictor)
+    // ---------------------------------------------------------------- Tournament Predictor
     const provisionalPairs = new Set();
     const fieldH2H = (() => {
         const groups = {};
@@ -3702,31 +3476,39 @@
         return out;
     }
 
-    // Sidebar entry: a clone of the native "Tournaments" item (same classes, same icon), pointed at /predictor
+    // Use a same-document fragment. The SPA can observe even a pushState without popstate.
+    const PREDICTOR_HASH = '#fpt-predictor';
+    function onPredictorClick(ev) {
+        const a = ev.target.closest?.('li[data-tour="nav-predictor"] a');
+        if (!a) return;
+        // Hydration may have replaced the anchor since the last route pass.
+        setAttr(a, 'href', PREDICTOR_HASH);
+        if (!isPlainClick(ev)) return;
+        ev.preventDefault();
+        ev.stopImmediatePropagation();
+        if (location.hash !== PREDICTOR_HASH) location.hash = PREDICTOR_HASH;
+        queueRoute();
+    }
+
     function ensurePredictorSidebar() {
         const tournLi = document.querySelector('li[data-tour="nav-tournaments"]');
         if (!tournLi) return;
-        const onPred = /^\/predictor\/?$/.test(location.pathname);
+        const onPred = location.hash === PREDICTOR_HASH;
         let li = document.querySelector('li[data-tour="nav-predictor"]');
         if (!li) {
             li = tournLi.cloneNode(true);
             li.setAttribute('data-tour', 'nav-predictor');
             const a = li.querySelector('a');
             if (!a) return;
-            a.setAttribute('href', '/predictor');
             const walker = document.createTreeWalker(a, NodeFilter.SHOW_TEXT);
             for (let n; (n = walker.nextNode());) if (/Tournaments/.test(n.nodeValue)) n.nodeValue = n.nodeValue.replace('Tournaments', 'Predictor');
-            a.addEventListener('click', e => spaNav('/predictor', e));
             tournLi.after(li);
         }
         const a = li.querySelector('a');
         if (a) {
+            setAttr(a, 'href', PREDICTOR_HASH);
             setAttr(a, 'data-active', onPred ? 'true' : 'false');
             if (onPred) setAttr(a, 'aria-current', 'page'); else setAttr(a, 'aria-current', null);
-        }
-        if (onPred) {
-            const ta = tournLi.querySelector('a');
-            if (ta && ta.getAttribute('data-active') === 'true') ta.setAttribute('data-active', 'false');
         }
     }
 
@@ -3805,7 +3587,6 @@
                 ctlGroup('Series', selectEl([5, 7, 9, 15, 21].map(n => [n, `Bo${n}`]), settings.predGames, v => { settings.predGames = Number(v); saveSettings(); renderSim(); })),
                 !isTourn ? ctlGroup('Size', selectEl([[0, 'full field'], [64, 'top 64'], [32, 'top 32'], [16, 'top 16'], [8, 'top 8']], settings.predTopN, v => { settings.predTopN = Number(v); saveSettings(); renderSim(); })) : null,
                 ctlGroup('Our bot', selectEl(verOpts, settings.predVer ?? '', v => { settings.predVer = v; saveSettings(); renderSim(); }, 'Bot version used for our head-to-head results')),
-                ctlGroup('Book maps', selectEl([['1', 'excluded'], ['0', 'included']], settings.hideBook ? '1' : '0', v => { settings.hideBook = v === '1'; saveSettings(); renderSim(); }, 'Exclude games on detected book maps from our head-to-head results')),
                 ctlGroup('Bracket', selectEl([[64, 'from Ro64'], [32, 'from Ro32'], [16, 'from Ro16'], [8, 'from quarters'], [4, 'from semis']], settings.predFrom, v => { settings.predFrom = Number(v); saveSettings(); renderSim(); })),
                 isTourn ? ctlGroup('Results', selectEl([['1', 'lock played matches'], ['0', 'ignore played matches']], settings.predLive ? '1' : '0', v => { settings.predLive = v === '1'; saveSettings(); renderSim(); })) : null,
             ].filter(Boolean));
@@ -3887,9 +3668,7 @@
             const games = settings.predGames || GAMES_PER_MATCH;
             ensureFieldH2H(field.map(f => f.id), new Set(field.map(f => f.id)));
             const ver = predVersion();
-            let nBook = 0;
-            if (mine.teamId) for (const n of vsIndex(ver).excl?.values() || []) nBook += n;
-            const verNote = (ver != null ? `, our H2H on v${ver} vs each team's latest bot` : '') + (nBook ? `, ${bookNote(nBook)}` : '')
+            const verNote = (ver != null ? `, our H2H on v${ver} vs each team's latest bot` : '')
                 + (provisionalPairs.size || provisionalNote(stats.recs) ? ', provisional H2H (event status unknown)' : '');
 
             if (settings.predFormat === 'single') {
@@ -4022,21 +3801,27 @@ main[data-fpt-pred] > :not([data-fpt-root]) { display: none !important; }
         try {
             injectStyle();
             ensurePredictorSidebar();
+            if (location.hash === PREDICTOR_HASH) {
+                cleanupLadder();
+                cleanupTeam();
+                cleanupMatches();
+                cleanupMatchLists();
+                mountPredictor();
+                return;
+            }
+            cleanupPredictor();
             const p = location.pathname;
             const isLadder = /^\/ladder\/?$/.test(p);
             const teamM = p.match(/^\/team(?:\/([^/?#]+))?\/?$/);
             const isMatches = /^\/matches\/?$/.test(p);
-            const isPred = /^\/predictor\/?$/.test(p);
 
             if (!isLadder) cleanupLadder();
             if (!teamM) cleanupTeam();
             if (!isMatches) cleanupMatches();
-            if (!isPred) cleanupPredictor();
 
             if (isLadder) enhanceLadder();
             else if (teamM) enhanceTeam(teamM[1] || null);
             else if (isMatches) enhanceMatches();
-            else if (isPred) mountPredictor();
             scanMatchLists();
             if (teamM || isMatches || /^\/(match|maps?|challenge)(\/|$)/.test(p)) {
                 const main = document.querySelector('main');
@@ -4116,8 +3901,6 @@ main[data-fpt-pred] > :not([data-fpt-root]) { display: none !important; }
             DEFAULT_HASHES,
             stats,
             ensureStats,
-            bookState,
-            bookSplit,
             extractGameRec,
             eligibleScore,
             ensureFieldH2H,
@@ -4129,7 +3912,6 @@ main[data-fpt-pred] > :not([data-fpt-root]) { display: none !important; }
             mapTable,
             vsCellInfo,
             labelNativeMaps,
-            sideTitanium,
             workPool,
             net,
             settings,
@@ -4152,6 +3934,8 @@ main[data-fpt-pred] > :not([data-fpt-root]) { display: none !important; }
             };
         }
         window.addEventListener('popstate', queueRoute);
+        window.addEventListener('hashchange', queueRoute);
+        document.addEventListener('click', onPredictorClick, true);
         document.addEventListener('DOMContentLoaded', queueRoute);
         setInterval(route, 1500);
         setInterval(statsPollTick, 2000);

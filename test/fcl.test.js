@@ -255,7 +255,7 @@ function installation() {
     function reload(location, browser = {}) {
         const context = {
             location, URLSearchParams,
-            window, document, ...browser, AbortController, clearTimeout, __FPT_NO_BOOT__: true, __FPT_TEST_HOOK__: true,
+            window, document, __FPT_NO_BOOT__: true, ...browser, AbortController, clearTimeout, __FPT_TEST_HOOK__: true,
             setTimeout(fn, ms) {
                 if (ms === 50 && browser.MutationObserver) queueMicrotask(fn);
                 if (ms === 300) queueMicrotask(fn); // flush IndexedDB writes
@@ -277,6 +277,182 @@ function installation() {
     return { reload, databases, get, set };
 }
 
+test('legacy engines load saved settings without Object.hasOwn', () => {
+    const vm = require('node:vm');
+    const context = vm.createContext({
+        __FPT_TEST_HOOK__: true, window,
+        localStorage: { getItem: key => key === 'fcl-spt:settings' ? '{"foldRuns":false,"hideBooks":true}' : null },
+    });
+    vm.runInContext('delete Object.hasOwn', context);
+    script.runInContext(context);
+    const { settings } = context.__FPT_EXPORTS__;
+    assert.equal(settings.foldRuns, false);
+    assert.equal(settings.statsScope, 'latest');
+    assert.equal('hideBooks' in settings, false);
+});
+
+function predictorBrowser(start = 'https://code.florent.vc/ladder?season=3#rank') {
+    const url = new URL(start);
+    const entries = [url.href], frames = [], clicks = [], nativeRoutes = [];
+    const listeners = {};
+    let index = 0;
+    function emit(type) { for (const fn of listeners[type] || []) fn(); }
+    function record() { entries.splice(++index, Infinity, url.href); }
+    const location = {
+        get pathname() { return url.pathname; },
+        get search() { return url.search; },
+        get hash() { return url.hash; },
+        set hash(value) {
+            if (url.hash === value) return;
+            url.hash = value;
+            record();
+            emit('hashchange');
+        },
+    };
+    // Model a router that renders on either History API write, even without popstate.
+    const main = new Element();
+    main.querySelectorAll = () => [];
+    function renderNative() {
+        const page = ['/ladder', '/tournaments'].includes(url.pathname) ? url.pathname : 'Not Found';
+        nativeRoutes.push(page);
+        main.textContent = page;
+    }
+    const history = {
+        pushState(state, title, path) { url.href = new URL(path, url); record(); renderNative(); },
+        replaceState(state, title, path) { url.href = new URL(path, url); entries[index] = url.href; renderNative(); },
+        go(delta) {
+            const previous = new URL(url);
+            url.href = entries[index += delta];
+            if (previous.pathname !== url.pathname) renderNative();
+            emit('popstate');
+            if (previous.hash !== url.hash) emit('hashchange');
+        },
+    };
+    main.append = child => { child.parentElement = main; child.isConnected = true; main.children.push(child); };
+    let predictor, anchor;
+    const tournaments = {
+        cloneNode() {
+            anchor = new Element();
+            const li = new Element();
+            li.querySelector = () => anchor;
+            return li;
+        },
+        after(li) { predictor = li; },
+        querySelector: () => null,
+    };
+    const doc = {
+        ...document, documentElement: new Element(), head: new Element(),
+        createTreeWalker: () => ({ nextNode: () => null }),
+        querySelector(selector) {
+            if (selector === 'li[data-tour="nav-tournaments"]') return tournaments;
+            if (selector === 'li[data-tour="nav-predictor"]') return predictor;
+            if (selector === 'main') return main;
+        },
+        addEventListener(type, fn, capture) {
+            if (type === 'click') {
+                assert.equal(capture, true);
+                clicks.push(fn);
+            }
+        },
+    };
+    installation().reload(location, {
+        __FPT_NO_BOOT__: false, document: doc, NodeFilter: { SHOW_TEXT: 4 },
+        window: {
+            fetch: () => new Promise(() => {}),
+            addEventListener(type, fn) { (listeners[type] ||= []).push(fn); },
+            dispatchEvent() { assert.fail('unexpected synthetic navigation'); },
+        },
+        history,
+        MutationObserver: class { observe() {} }, setInterval() {},
+        requestAnimationFrame: fn => frames.push(fn),
+    });
+    function routeFrame() {
+        assert.equal(frames.length, 1);
+        frames.shift()();
+        assert.equal(clicks.length, 1);
+    }
+    routeFrame();
+    const icon = {
+        closest(selector) {
+            return selector === `li[data-tour="${predictor.getAttribute('data-tour')}"] a` ? anchor : null;
+        },
+    };
+    function click(options) {
+        const calls = [];
+        clicks[0]({
+            target: icon, button: 0, ...options,
+            preventDefault() { calls.push('prevent'); },
+            stopImmediatePropagation() { calls.push('stop'); },
+        });
+        return calls;
+    }
+    return {
+        location, url, entries, frames, nativeRoutes, history, main, click, routeFrame,
+        get anchor() { return anchor; },
+        hydrate() { anchor = new Element(); anchor.setAttribute('href', '/tournaments'); },
+    };
+}
+
+test('Predictor avoids router-observed history writes and restores path, query and fragment on Back', () => {
+    const b = predictorBrowser();
+    const { click, routeFrame, main, history, url, nativeRoutes } = b;
+    const start = url.href;
+    b.hydrate();
+    assert.deepEqual(click(), ['prevent', 'stop']);
+    routeFrame();
+    assert.deepEqual(nativeRoutes, []);
+    assert.equal(url.href, 'https://code.florent.vc/ladder?season=3#fpt-predictor');
+    assert.equal(b.anchor.getAttribute('aria-current'), 'page');
+    assert.equal(main.hasAttribute('data-fpt-pred'), true);
+    click();
+    routeFrame();
+    assert.equal(main.children.length, 1);
+    assert.equal(b.entries.length, 2);
+
+    history.go(-1);
+    routeFrame();
+    assert.equal(url.href, start);
+    assert.equal(b.anchor.hasAttribute('aria-current'), false);
+    assert.equal(main.hasAttribute('data-fpt-pred'), false);
+    assert.equal(main.children.length, 0);
+
+    history.go(1);
+    routeFrame();
+    assert.equal(main.hasAttribute('data-fpt-pred'), true);
+    assert.deepEqual(click({ target: new Element() }), []);
+    history.pushState({}, '', '/tournaments');
+    routeFrame();
+    assert.equal(main.hasAttribute('data-fpt-pred'), false);
+    assert.equal(main.textContent, '/tournaments');
+    history.go(-1);
+    routeFrame();
+    assert.equal(main.hasAttribute('data-fpt-pred'), true);
+    history.replaceState({}, '', '/ladder');
+    routeFrame();
+    assert.equal(main.hasAttribute('data-fpt-pred'), false);
+    assert.deepEqual(nativeRoutes, ['/tournaments', '/ladder', '/ladder']);
+});
+
+test('Predictor modified clicks resolve to a native page and work on fresh boot and hashchange', () => {
+    const b = predictorBrowser();
+    assert.equal(b.anchor.getAttribute('href'), '#fpt-predictor');
+    b.hydrate();
+    for (const key of ['ctrlKey', 'metaKey', 'altKey', 'shiftKey']) assert.deepEqual(b.click({ [key]: true }), []);
+    for (const button of [1, 2]) assert.deepEqual(b.click({ button }), []);
+    assert.equal(b.frames.length, 0);
+    assert.deepEqual(b.nativeRoutes, []);
+    const href = new URL(b.anchor.getAttribute('href'), b.url);
+    assert.equal(href.href, 'https://code.florent.vc/ladder?season=3#fpt-predictor');
+    const tab = predictorBrowser(href);
+    assert.equal(tab.main.hasAttribute('data-fpt-pred'), true);
+    tab.location.hash = '#other';
+    tab.routeFrame();
+    assert.equal(tab.main.hasAttribute('data-fpt-pred'), false);
+    tab.location.hash = href.hash;
+    tab.routeFrame();
+    assert.equal(tab.main.hasAttribute('data-fpt-pred'), true);
+});
+
 const hashes = f.DEFAULT_HASHES;
 async function sync(client, m) {
     replies.set(hashes.teamCurrent, { team: { id: 'a' } });
@@ -296,10 +472,10 @@ test('upgrade discards fresh legacy history coverage, stats, games and field sco
     for (const v of [2, 3, 4]) set('fieldH2H-v' + v, {
         v, ids: ['a', 'b'], t0: now, g: [[0, 0, 1, 6, 1, 1, 2]], teams: { a: { at: now, newest: now } },
     });
-    set('settings', { hideBook: false });
+    set('settings', { statsScope: 'all' });
     for (const name of ['fcl-spt', 'fcl-spt-games-v2']) databases.set(name, new Map([['m', [{ winnerSide: 'a' }]]]));
     const client = reload();
-    assert.equal(client.settings.hideBook, false);
+    assert.equal(client.settings.statsScope, 'all');
     assert.equal(client.stats.seenMatches.size + client.stats.recs.length + client.stats.fullAt + client.stats.at, 0);
     assert.equal(client.fieldPairs().size, 0);
     assert.equal(client.fieldH2H.teams.a, undefined);
@@ -626,37 +802,54 @@ test('native list renders 11-3 across excluded rows, reopens in place and surviv
     }
 });
 
-test('book detection distinguishes exact titanium, missing data, carryover and manual overrides', () => {
-    const client = installation().reload();
-    const games = client.stats.recs;
-    function loss(oppVer, oppTi, changes = {}) {
-        const id = 'game-' + games.length;
-        games.push({ id, mid: id, opp: 'b', oppVer, map: 'Arena', oppTi, res: 0,
-            cond: 'titanium_collected', turns: 1001, ...changes });
+test('legacy filters and cached classifications cannot suppress eligible games', () => {
+    const { set, reload } = installation();
+    const now = Date.now();
+    set('settings', { hideBook: true, hideBooks: true, bookManual: { 'b|Fort': true }, foldRuns: false });
+    const recs = [];
+    function add(map, fields) {
+        recs.push({ id: String(recs.length), mid: 'm', t: now, ver: 1, opp: 'b', oppVer: 2,
+            map, res: 0, ...fields });
     }
     for (let i = 0; i < 3; i++) {
-        loss(1, 80, { cond: 'resigned', turns: 100 });
-        loss(2, i === 0 ? null : i);
-        loss(3, i);
-        loss(4, null, { turns: 999 });
-        loss(5, 80, { res: Number(i === 0) });
+        add('Arena', { cond: 'titanium_collected', turns: 1000 });
+        add('Hill', { cond: 'resigned', oppTi: 80 });
     }
-    loss(6, 80, { cond: 'resigned' });
-    loss(7, 99);
-    loss(8, null);
-    loss(9, 99, { cond: 'resigned' });
-    const state = client.bookState();
-    assert.deepEqual(Array.from(state.flags, flag => flag.ver).sort((a, b) => a - b), [1, 2, 6, 7, 8]);
-    assert.equal(client.bookSplit(games).excl.length, 9);
-    client.settings.bookManual['b|Arena'] = false;
-    assert.equal(client.bookState().ids.size, 0);
-    client.settings.bookManual['b|Arena'] = true;
-    assert.equal(client.bookState().ids.size, games.length);
-    client.settings.hideBook = false;
-    assert.equal(client.bookSplit(games).excl.length, 0);
-    const fixtureGame = client.decodeSerovalResponse(giftResponse)[0];
-    assert.equal(client.sideTitanium(fixtureGame, 'b'), null);
-    assert.equal(client.sideTitanium({ stats: { b: { titanium: 80 } } }, 'b'), 80);
+    add('Fort', { res: 1, book: true });
+    set('stats-v4', { teamId: 'a', main: 1, at: now, fullAt: now, seen: ['m'], recs });
+
+    const client = reload();
+    assert.equal(client.settings.foldRuns, false);
+    for (const key of ['hideBook', 'hideBooks', 'bookManual']) assert.equal(key in client.settings, false);
+    const games = client.vsRecs('b');
+    assert.equal(games.length, 7);
+    assert.equal(client.normWR(games).raw, 1 / 7);
+    assert.equal(client.normWR(games).wr, 1 / 3);
+    const index = client.vsIndex();
+    assert.equal(index.get('b').length, 7);
+    const cell = client.vsCellInfo('b', index, 'a');
+    assert.equal(cell.text, '33%');
+    assert.match(cell.title, /7 games over 3 maps/);
+    assert.doesNotMatch(cell.title, /book|excl/i);
+    const predict = client.buildPairPredictor([{ id: 'a' }, { id: 'b' }], 1, 'a');
+    assert.ok(Math.abs(predict(0, 1) - (4 + 7 / 3) / 15) < 1e-12);
+});
+
+test('mixed match sync retains repeated losses on a previously hidden map and excludes Gift Run across reloads', async () => {
+    const { set, reload } = installation();
+    set('settings', { hideBooks: true, bookManual: { 'b|Arena': true } });
+    replies.set(hashes.mapsPool, poolResponse);
+    replies.set(hashes.matchGames, [gift, ...[1, 2, 3].map(id => ({
+        ...regular, gameMode: 'Economy', id: String(id), winCondition: 'titanium_collected', turnsPlayed: 1000,
+    }))]);
+    const client = reload();
+    await sync(client, match);
+    for (const instance of [client, reload()]) {
+        const games = instance.vsRecs('b');
+        assert.deepEqual(Array.from(games, r => r.id).sort(), ['1', '2', '3']);
+        assert.equal(instance.mapNormWR(games).wr, 0);
+        assert.equal(instance.vsCellInfo('b', instance.vsIndex(), 'a').text, '0%');
+    }
 });
 
 test('thin reversed history preserves side fields and cannot erase event evidence', () => {
