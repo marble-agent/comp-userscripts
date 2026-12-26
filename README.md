@@ -1,26 +1,35 @@
-# secret pantheon tech (FCL)
+# fcl script
 
-A Tampermonkey userscript that adds denser match history and ladder views, bot versions, stats and a sprint predictor to **Florent Code League** (`code.florent.vc`).
+Copyright (c) 2026 Yufan Wang. Distributed under the [MIT license](LICENSE).
 
-> Looking for another competition? See the [`main`](https://github.com/yufanwang07/secret-pantheon-tech) branch for the full branch index (including [`cambc`](https://github.com/yufanwang07/secret-pantheon-tech/tree/cambc)).
+A userscript for Violentmonkey and Tampermonkey that adds denser match history and ladder views, bot versions, stats and a sprint predictor to **Florent Code League** (`code.florent.vc`).
 
-## Install
+## Install or update
 
-1. Install [Tampermonkey](https://www.tampermonkey.net/) (Chrome/Edge/Brave: enable Developer Mode in `chrome://extensions` and allow User Scripts in Tampermonkey's extension details).
-2. Open the raw script — Tampermonkey will prompt to install:
-
-   **[Install `secret_pantheon_tech.user.js` (FCL)](https://raw.githubusercontent.com/yufanwang07/secret-pantheon-tech/fcl/secret_pantheon_tech.user.js)**
-
+1. Install Violentmonkey or [Tampermonkey](https://www.tampermonkey.net/). For Tampermonkey on Chrome, Edge or Brave, enable Developer Mode in `chrome://extensions` and allow User Scripts in the extension details.
+2. Open **[Install fcl script](https://raw.githubusercontent.com/marble-agent/comp-userscripts/fcl/fcl-script.user.js)** and accept the userscript manager’s prompt.
 3. Reload `code.florent.vc`.
 
-Updates check automatically via `@updateURL` on this `fcl` branch. It uses a separate `@namespace` (`prominence-chan/fcl`), so it can stay installed side-by-side with the `cambc` branch script.
+The [update URL](https://raw.githubusercontent.com/marble-agent/comp-userscripts/fcl/fcl-script.user.js) follows the `fcl` branch of `marble-agent/comp-userscripts`. The default branch is `main`. If your installed copy still points to the old repository, open the install link once to update it. Disable any duplicate under an earlier name.
 
 ## What it adds
 
-No theme of its own: everything new reuses the site's existing classes (tables, cards, headings, buttons), and the only injected CSS is spacing (tighter rows) plus hiding folded rows.
+The script reuses the site's styling. On an opponent's team page, **Matches of interest** sticks to the top of the history column while you scroll.
+
+### Gift Run and upgrades
+
+Known Gift Run games are excluded from statistics, matchup totals and predictor head-to-head results. Mixed matches contribute their other games. Individual history rows retain official scores. Matches without game details stay unfolded and out of calculated totals.
+
+The first sync after upgrading ignores older personal statistics, history sync positions, predictor totals and cached game details. It rebuilds from the available history within the usual date and page limits. Settings, manual book overrides and bot versions carry over.
+
+Map labels use explicit modes, Gift Run collections and the mode in the site’s `.map26` files. Rotation numbers, names and win conditions do not determine labels. An event-only result such as `presents_delivered` excludes that game. Resignation and other ordinary endings cannot rule out Gift Run.
+
+- The script remembers confirmed event maps across pool changes, including the four known 2026 maps offline. A Standard board may host Gift Run. If a map name is reused, the script continues to exclude it unless the game explicitly says it was non-event. Positive game evidence takes precedence. Ordinary games on reused maps can therefore be undercounted.
+- Without enough metadata, games count provisionally and may include undetected event games. For example, a Standard file without collection data cannot establish event status. Affected matches stay unfolded. Their totals and sync positions are omitted from saved aggregates so a reload can retry against cached details. A current pool cannot reconstruct an unreported historical event or identify which game an unlinked summary describes.
+- Unrecognized or missing modes leave plain map names. Names sent to the site and saved book overrides stay unchanged.
 
 - **Compression**
-  - Native match history rows (matches page, team pages) are tightened, and consecutive unrated matches vs the same opponent fold into one row (`3x ▸` to expand; hover for map / series totals).
+  - Native match history rows (matches page, team pages) are tightened, and completed unrated matches between the same bot versions less than two hours apart fold together across intervening opponents or rated rows. Gift Run breaks a block. Click `3x ▸` to expand or hover for map and series totals.
   - Ladder rows are tightened (bios clamp to one line).
 - **Versioning**
   - Bot version (`vN`) next to each team name on native match rows.
@@ -37,3 +46,7 @@ No theme of its own: everything new reuses the site's existing classes (tables, 
 
 - **Missing data when signed out**: `/api/ladder` is public, while match history, turret stats, and challenges require an active `code.florent.vc` session.
 - **Clear cached stats**: run `Object.keys(localStorage).filter(k => k.startsWith('fcl-spt:')).forEach(k => localStorage.removeItem(k))` in DevTools console and reload.
+
+## Local checks
+
+Run `node --test`, `node --check fcl-script.user.js` and `node --check test/fcl.test.js`. The tests use local fixtures and Node’s built-in test runner.
