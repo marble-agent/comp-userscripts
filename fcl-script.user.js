@@ -3,7 +3,7 @@
 // @author       Yufan Wang
 // @license      MIT
 // @namespace    prominence-chan/fcl
-// @version      2026-12-26.3
+// @version      2026-12-26.5
 // @description  Florent Code League: denser match history (unrated run folding) and ladder, bot versions on match rows, win rate by map / vs-team / turret / matchup stats, and a sprint tournament predictor. Uses the site's own styling.
 // @match        https://code.florent.vc/*
 // @updateURL    https://raw.githubusercontent.com/marble-agent/comp-userscripts/fcl/fcl-script.user.js
@@ -33,7 +33,6 @@
     const US_PRIOR_GAMES = 8;
     const H2H_PRIOR_MAPS = 20;
     const SUB_PRE = 3 * 36e5, PRE_W = 0.6, SUB_TAU = 4 * 36e5, NOSUB_TAU = 36 * 36e5, H2H_FILL = 20;
-    const RUN_GAP_MS = 2 * 36e5;
     const TURRET_TYPES = ['gunner', 'sentinel', 'launcher', 'spike'];
     const TURRET_LABELS = { gunner: 'Gunner', sentinel: 'Sentinel', launcher: 'Launcher', spike: 'Spike' };
     const WIN_COND_LABELS = {
@@ -480,12 +479,14 @@
     // matchId -> { [teamId]: version }; only ever gains non-null values, persisted so versions never flicker away
     const matchVer = new Map(Object.entries(loadJSON(LS + 'matchver-v1', {}) || {}));
     let matchVerDirty = false;
+    const validVersion = v => (typeof v === 'number' || (typeof v === 'string' && v.trim() !== ''))
+        && Number.isFinite(Number(v));
     function noteMatchVer(m) {
         if (!m?.id) return;
         const cur = matchVer.get(m.id) || {};
         let changed = false;
         for (const [tid, v] of [[m.teamAId, m.teamAVersion], [m.teamBId, m.teamBVersion]]) {
-            if (!tid || v == null || !Number.isFinite(Number(v)) || cur[tid] === Number(v)) continue;
+            if (!tid || !validVersion(v) || cur[tid] === Number(v)) continue;
             cur[tid] = Number(v);
             changed = true;
         }
@@ -540,12 +541,19 @@
             if (prev) {
                 // never let a later, thinner payload (live poll etc.) blank out fields we already know
                 merged = Object.assign({}, prev);
+                // A thin response can reverse the sides. Carry row data with its team.
+                if (prev.teamAId === val.teamBId && prev.teamBId === val.teamAId) {
+                    for (const [a, b] of [['teamAVersion', 'teamBVersion'], ['teamAName', 'teamBName'], ['scoreA', 'scoreB']]) {
+                        merged[a] = prev[b];
+                        merged[b] = prev[a];
+                    }
+                }
                 for (const k of Object.keys(val)) if (val[k] != null) merged[k] = val[k];
                 if (explicitGift(prev)) merged.isGiftRun = true;
+                if (prev.gift || hasGiftRun(prev)) merged.gift = true;
                 if (Array.isArray(prev.games) && Array.isArray(val.games)) {
                     // Unkeyed summaries can block folding, but cannot identify a particular result.
                     const games = prev.games.filter(g => g?.id != null || g?.gameNumber != null);
-                    if (prev.games.some(isGiftRun)) merged.gift = true;
                     for (const g of val.games) {
                         const i = games.findIndex(x => sameGame(x, g));
                         if (i < 0) games.push(g);
@@ -638,13 +646,15 @@
     }
 
     // ---------------------------------------------------------------- Cached core data loaders
-    let mePromise = null;
+    let mePromise = null, viewerTeamId = null;
     function getMe() {
         mePromise ??= (async () => {
             try {
                 const d = await rpc('teamCurrent');
                 const team = d?.team || null;
-                return { teamId: team?.id ?? null, teamName: team?.name ?? null };
+                viewerTeamId = team?.id ?? null;
+                if (viewerTeamId) queueMatchNotification();
+                return { teamId: viewerTeamId, teamName: team?.name ?? null };
             } catch {
                 return { teamId: null, teamName: null };
             }
@@ -750,6 +760,7 @@
     function rememberEvent(name) {
         if (eventMaps.has(name)) return;
         eventMaps.add(name);
+        queueMatchNotification();
         saveJSON(LS + 'giftMaps-v1', [...eventMaps]);
     }
     const collectionMaps = new Set();
@@ -1018,6 +1029,44 @@
     // History scores include every mode. Rebuild side totals from eligible games,
     // including for the field predictor, which doesn't use personal stats records.
     const matchScores = new Map();
+    // Zero eligible wins can also mean missing results, draws or a partial series.
+    const historyGames = new WeakMap();
+    const evidenceFor = id => historyGames.get(matchScores.get(id));
+    // Late summaries may identify a previously unresolved detail by game ID.
+    // A match-wide mode alone must never overwrite individual game evidence.
+    function historyGift(g, summaries) {
+        if (!g || explicitlyRegular(g)) return false;
+        if (isGiftRun(g)) return true;
+        return Array.isArray(summaries) && !modeOf(g) && summaries.some(x =>
+            sameGame(x, g) && isGiftRun(x) && (!mapNameOf(g) || mapNameOf(g) === mapNameOf(x)));
+    }
+
+    function distinctGames(games) {
+        const ids = games.map(g => g?.id).filter(id => id != null);
+        return new Set(ids).size === ids.length;
+    }
+
+    function giftOnly(m, row = m) {
+        if (!m || explicitlyRegular(m)) return false;
+        const details = evidenceFor(m.id)?.games;
+        const groups = [details, m.games, m.maps, m.mapNames].filter(xs => Array.isArray(xs) && xs.length);
+        if (!groups.length) return explicitGift(m);
+        if ((m.status ?? row.status) !== 'complete') return false;
+        const count = Math.max(...[m, row].map(x => Number.isInteger(x.scoreA) && Number.isInteger(x.scoreB)
+            ? x.scoreA + x.scoreB : 0), m.gameCount || 0, m.totalGames || 0);
+        const games = details || groups.reduce((a, b) => a.length >= b.length ? a : b);
+        if (games.length < count || (!explicitGift(m) && !details && !count)) return false;
+        // A summary may mention just one game. Never extrapolate that marker
+        // to other results, or let a match flag override contrary game data.
+        if (!distinctGames(games)) return false;
+        return groups.every(xs => xs.length <= games.length && xs.every(g =>
+            historyGift(g, xs === details ? m.games : xs === m.games ? details : null)));
+    }
+
+    function visibleHistory(matches) {
+        return matches.filter(m => !giftOnly(matchCache.get(m.id) || m, m));
+    }
+
     function eligibleScore(m, games) {
         let a = 0, b = 0, gift = hasGiftRun(m);
         for (const g of games) {
@@ -1027,6 +1076,25 @@
             if (side === 'b') b++;
         }
         return { a, b, gift };
+    }
+
+    // History totals may include known games from a mixed match, never tentative ones.
+    function historyScore(m) {
+        const score = matchScores.get(m.id);
+        const cached = matchCache.get(m.id);
+        const source = evidenceFor(m.id);
+        if (source?.games.some(isGiftRun)) {
+            // Resolve the subset against current map evidence and the card's
+            // side order, even if a later poll reversed the teams.
+            const confirmed = source.games.filter(g => !unresolvedGame(source, g));
+            const eligible = eligibleScore(source, confirmed);
+            if (source.teamAId === m.teamBId && source.teamBId === m.teamAId) {
+                return { a: eligible.b, b: eligible.a, gift: true };
+            }
+            return eligible;
+        }
+        if (!score || (!score.gift && (m.gift || cached?.gift || hasGiftRun(m) || hasGiftRun(cached)))) return null;
+        return score.provisional ? score.confirmed : score;
     }
 
     async function getMatchGames(m) {
@@ -1043,7 +1111,7 @@
             // Never write an inferred false flag or promote a result to a map rule.
             if (!mapNameOf(g) && mapNameOf(summary)) { g.mapName = mapNameOf(summary); changed = true; }
             if (!modeOf(g) && modeOf(summary)) { g.gameMode = modeOf(summary); changed = true; }
-            if (g.isGiftRun !== true && (explicitGift(m) || explicitGift(history) || explicitGift(summary) || explicitGift(summary?.map))) {
+            if (g.isGiftRun !== true && (explicitGift(summary) || explicitGift(summary?.map))) {
                 g.isGiftRun = true;
                 changed = true;
             } else if (explicitlyRegular(summary) && !explicitGift(g) && !explicitlyRegular(g)) {
@@ -1059,8 +1127,25 @@
             }
             await Promise.all(games.map(game => resolveMode(mapNameOf(game))));
             const score = eligibleScore(m, games);
-            if (games.some(g => unresolvedGame(m, g))) score.provisional = true;
+            const confirmed = games.filter(g => !unresolvedGame(m, g));
+            // An unlinked event summary cannot tell us which result to subtract.
+            if ((m.gift || history?.gift || hasGiftRun(history) || score.gift) && !games.some(isGiftRun) && !isGiftRun(m)) {
+                score.gift = true;
+                score.provisional = true;
+            } else if (confirmed.length !== games.length) {
+                score.provisional = true;
+                score.confirmed = eligibleScore(m, confirmed);
+            }
+            // Keep only the fields needed by history after loadGames evicts
+            // the much larger per-game statistics from its bounded cache.
+            const evidence = games.map(g => ({
+                id: g.id, gameNumber: g.gameNumber, mapName: mapNameOf(g), gameMode: modeOf(g),
+                isGiftRun: explicitlyRegular(g) ? false : explicitGift(g) ? true : undefined,
+                winnerId: g.winnerId, winnerSide: g.winnerSide,
+            }));
+            historyGames.set(score, { games: evidence, teamAId: m.teamAId, teamBId: m.teamBId });
             matchScores.set(m.id, score);
+            if (listHooks.size || teamHook) queueMatchNotification();
         }
         return games;
     }
@@ -1219,6 +1304,86 @@
     const emptyMsg = txt => h('p', { class: CLS.empty }, txt);
 
     // ---------------------------------------------------------------- Quick unrated challenges (team page only)
+    // A successful creation ties a particular match to its sender and recipient.
+    // Neither A/B order nor the "unrated" trigger identifies the sender.
+    const challengeReceipts = new Map(Object.entries(loadJSON(LS + 'challenges-v1', {}) || {}));
+    const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
+    const directions = ['Outgoing', 'Incoming', 'Unknown'];
+    const outgoingKey = () => LS + 'autoscrim-v1:' + viewerTeamId;
+    const manualKey = () => LS + 'manual-direction-v1:' + viewerTeamId;
+    let importedIds, manualMarks;
+
+    function parseOutgoing(raw) {
+        const data = JSON.parse(raw);
+        if (data?.version !== 1 || Object.keys(data).length !== 2 || !Array.isArray(data.outgoing)
+            || !data.outgoing.every(id => typeof id === 'string' && uuid.test(id))) {
+            throw new Error('Invalid outgoing list');
+        }
+        return new Set(data.outgoing.map(id => id.toLowerCase()));
+    }
+
+    function readOutgoing() {
+        return parseOutgoing(localStorage.getItem(outgoingKey()) ?? '{"version":1,"outgoing":[]}');
+    }
+
+    // Reload before merging so an older tab doesn't discard earlier imports.
+    // Publish to the in-memory cache only after local storage succeeds.
+    function importOutgoing(raw) {
+        if (!viewerTeamId) throw new Error('No current team');
+        const ids = parseOutgoing(raw);
+        const merged = readOutgoing();
+        const before = merged.size;
+        for (const id of ids) merged.add(id);
+        localStorage.setItem(outgoingKey(), JSON.stringify({ version: 1, outgoing: [...merged] }));
+        importedIds = merged;
+        return merged.size - before;
+    }
+
+    function directionOpponent(m) {
+        if (!viewerTeamId || !m.id || !isUnrated(m) || m.status !== 'complete'
+            || m.pendingGames || m.provisional || m.gift || hasGiftRun(m)
+            || (Array.isArray(m.games) && m.games.some(g => unresolvedGame(m, g)))
+            || !m.teamAId || !m.teamBId || m.teamAId === m.teamBId) return null;
+        return m.teamAId === viewerTeamId ? m.teamBId : m.teamBId === viewerTeamId ? m.teamAId : null;
+    }
+
+    function setManualDirection(m, direction) {
+        const opponent = directionOpponent(m);
+        if (!opponent || (direction !== null && !directions.includes(direction))) throw new Error('Invalid direction');
+        const marks = new Map(Object.entries(JSON.parse(localStorage.getItem(manualKey()) ?? '{}')));
+        if (direction === null) marks.delete(m.id);
+        else marks.set(m.id, { direction, opponent, source: 'manual' });
+        localStorage.setItem(manualKey(), JSON.stringify(Object.fromEntries(marks)));
+        manualMarks = marks;
+    }
+
+    function directionInfo(m) {
+        const opponent = directionOpponent(m);
+        if (!opponent) return null;
+        manualMarks ??= new Map(Object.entries(loadJSON(manualKey(), {}) || {}));
+        const mark = manualMarks.get(m.id);
+        if (mark?.source === 'manual' && mark.opponent === opponent && directions.includes(mark.direction)) {
+            return { direction: mark.direction, source: 'Manual override' };
+        }
+        const receipt = challengeReceipts.get(m.id);
+        if (receipt?.from === viewerTeamId && receipt.to === opponent) {
+            return { direction: 'Outgoing', source: 'Quick Challenge' };
+        }
+        if (receipt?.to === viewerTeamId && receipt.from === opponent) {
+            return { direction: 'Incoming', source: 'Quick Challenge' };
+        }
+        if (!importedIds) {
+            try { importedIds = readOutgoing(); } catch { importedIds = new Set(); }
+        }
+        if (importedIds.has(m.id.toLowerCase())) return { direction: 'Outgoing', source: 'Autoscrim import' };
+        return { direction: 'Unknown', source: 'No local evidence' };
+    }
+
+    function scrimDirection(m) {
+        const value = directionInfo(m)?.direction;
+        return value && value !== 'Unknown' ? value : '';
+    }
+
     async function sendQuickChallenge(oppId, { mode = 'random', btn = null, statusEl = null } = {}) {
         if (!oppId) return;
         const say = (txt, href) => {
@@ -1236,7 +1401,15 @@
             if (chosen?.length) payload.mapNames = chosen;
             const res = await rpc('createChallenge', payload, { method: 'POST' });
             if (res?.error) say(String(res.error));
-            else if (res?.matchId) say('challenge sent, open match', `/match/${res.matchId}`);
+            else if (res?.matchId) {
+                if (viewerTeamId) {
+                    challengeReceipts.set(res.matchId, { from: viewerTeamId, to: oppId });
+                    while (challengeReceipts.size > 1000) challengeReceipts.delete(challengeReceipts.keys().next().value);
+                    saveJSON(LS + 'challenges-v1', Object.fromEntries(challengeReceipts));
+                    queueMatchNotification();
+                }
+                say('challenge sent, open match', `/match/${res.matchId}`);
+            }
             else say('challenge sent');
         } catch (err) {
             say('challenge failed: ' + (err?.message || 'error'));
@@ -1784,34 +1957,24 @@
     }
     // ---------------------------------------------------------------- Run folding & Match row rendering
     const isUnrated = m => m.rated === false || (m.rated == null && m.triggeredBy === 'unrated');
-    const matchPairKey = m => [m.teamAId || '', m.teamBId || ''].sort().join('|');
-
-    // Fold only when both teams ran the exact same bot versions in both matches (unknown versions never fold)
-    const verKey = m => (m.teamAVersion == null || m.teamBVersion == null) ? null
-        : [`${m.teamAId}:${m.teamAVersion}`, `${m.teamBId}:${m.teamBVersion}`].sort().join('|');
-
-    function withinRunGap(a, b) {
-        const ta = parseTs(a.completedAt || a.createdAt), tb = parseTs(b.completedAt || b.createdAt);
-        return !!ta && !!tb && Math.abs(ta - tb) < RUN_GAP_MS;
-    }
-
+    // Group across the loaded list, preserving first appearance and each team's version.
     function foldRuns(matches) {
-        const out = [], active = new Map();
+        const out = [], groups = new Map();
         for (const m of matches) {
-            const pair = matchPairKey(m);
-            const gift = m.gift || hasGiftRun(m);
-            if (gift || m.pendingGames) active.clear();
-            const eligible = !gift && !m.pendingGames && isUnrated(m) && m.status === 'complete'
-                && m.teamAId && m.teamBId && verKey(m) != null;
-            const prev = eligible && active.get(pair);
-            if (prev && verKey(prev.matches[0]) === verKey(m) && withinRunGap(prev.matches.at(-1), m)) {
-                prev.matches.push(m);
-            } else {
-                const run = { matches: [m] };
+            const sides = [[m.teamAId, m.teamAVersion], [m.teamBId, m.teamBVersion]];
+            const eligible = isUnrated(m) && m.status === 'complete' && !m.gift && !hasGiftRun(m)
+                && !m.pendingGames && !m.provisional && m.teamAId !== m.teamBId
+                && !(Array.isArray(m.games) && m.games.some(g => unresolvedGame(m, g)))
+                && sides.every(([id, v]) => id && validVersion(v));
+            if (sides[0][0] > sides[1][0]) sides.reverse();
+            const key = eligible && JSON.stringify(sides.map(([id, v]) => [id, Number(v)]));
+            let run = key && groups.get(key);
+            if (!run) {
+                run = { matches: [] };
                 out.push(run);
-                if (eligible) active.set(pair, run);
-                else if (isUnrated(m)) active.delete(pair);
+                if (key) groups.set(key, run);
             }
+            run.matches.push(m);
         }
         return out;
     }
@@ -1819,7 +1982,7 @@
     // ---------------------------------------------------------------- Native match lists: tighter rows, bot versions, unrated run folding
     const NATIVE_ROW_GRID = 'grid-cols-[1fr_2.5rem_auto_2.5rem_1fr_7.5rem]';
     const openRuns = new Set();
-    const listHooks = new Map(); // container -> { mo, queued }
+    const listHooks = new Map(); // container -> { mo, queued, page }
 
     function isNativeMatchRow(el) {
         return el && el.tagName === 'A'
@@ -1829,35 +1992,55 @@
     const rowMatchId = row => (row.getAttribute('href') || '').match(/^\/match\/([^/?#]+)/)?.[1] || null;
     const linkTeamId = a => a?.getAttribute('href')?.match(/^\/team\/([^/?#]+)/)?.[1] || null;
 
+    // Keep the site's score separate from our display across observer passes.
+    // A replacement cell or a native text update takes precedence immediately.
+    const paintedScores = new WeakMap();
+    function nativeScoreText(cell, id, left) {
+        const text = cell?.textContent ?? '';
+        const saved = paintedScores.get(cell);
+        if (!saved || text !== saved.display) return text;
+        // React can recycle the cell before hydrating the new match or side order.
+        return saved.id === id && saved.left === left ? saved.original : '—';
+    }
+
+    function paintRunScore(rec, total = null) {
+        const cell = rec.row.children[2];
+        if (!cell) return;
+        const original = nativeScoreText(cell, rec.id, rec.teamAId);
+        const display = total ?? original;
+        if (display === original) paintedScores.delete(cell);
+        else paintedScores.set(cell, { id: rec.id, left: rec.teamAId, original, display });
+        setText(cell, display);
+    }
+
     // Build a minimal match-like record for a native row (cache data when we have it, DOM otherwise)
     function rowRecord(row) {
         const id = rowMatchId(row);
         const m = id ? matchCache.get(id) : null;
         const sideA = row.children[0], sideB = row.children[4];
-        const scoreTxt = (row.children[2]?.textContent || '').trim();
+        const versions = rowVersions(id, m, sideA, sideB);
+        const scoreTxt = nativeScoreText(row.children[2], id, versions.teamAId).trim();
         const sm = scoreTxt.match(/^(\d+)-(\d+)$/);
+        const flip = m && versions.teamAId === m.teamBId;
+        const scoreA = sm ? Number(sm[1]) : (flip ? m?.scoreB : m?.scoreA);
+        const scoreB = sm ? Number(sm[2]) : (flip ? m?.scoreA : m?.scoreB);
+        const score = matchScores.get(id);
         const domUnrated = !!row.querySelector('[title^="Unrated match"]');
         return {
             id,
             row,
             cached: !!m,
-            pendingGames: !!matchScores.get(id)?.provisional,
-            gift: m?.gift || hasGiftRun(m) || matchScores.get(id)?.gift || !!row.children[5]?.querySelector('[title*="gift run" i]'),
-            rated: m ? m.rated : !domUnrated,
+            // Never fold a partial game response into an official series score.
+            pendingGames: !score || !!score.provisional || score.a + score.b !== scoreA + scoreB,
+            gift: m?.gift || hasGiftRun(m) || score?.gift || evidenceFor(id)?.games.some(isGiftRun) || !!row.children[5]?.querySelector('[title*="gift run" i]'),
+            rated: m?.rated ?? (domUnrated ? false : undefined),
             triggeredBy: m ? m.triggeredBy : (domUnrated ? 'unrated' : null),
-            status: m ? m.status : (sm ? 'complete' : 'other'),
-            teamAId: m?.teamAId ?? linkTeamId(sideA?.querySelector('a[href^="/team/"]')),
-            teamBId: m?.teamBId ?? linkTeamId(sideB?.querySelector('a[href^="/team/"]')),
-            teamAName: sideA?.querySelector('a[href^="/team/"]')?.textContent?.trim() || m?.teamAName || '',
-            teamBName: sideB?.querySelector('a[href^="/team/"]')?.textContent?.trim() || m?.teamBName || '',
-            teamAVersion: null,
-            teamBVersion: null,
-            // DOM order (left/right) so scores line up with the DOM-ordered team ids below
-            scoreA: sm ? Number(sm[1]) : (m ? (m.scoreA ?? 0) : 0),
-            scoreB: sm ? Number(sm[2]) : (m ? (m.scoreB ?? 0) : 0),
+            status: m?.status ?? (sm ? 'complete' : 'other'),
+            ...versions,
+            teamAName: sideA?.querySelector('a[href^="/team/"]')?.textContent?.trim() || (flip ? m?.teamBName : m?.teamAName) || '',
+            teamBName: sideB?.querySelector('a[href^="/team/"]')?.textContent?.trim() || (flip ? m?.teamAName : m?.teamBName) || '',
+            scoreA, scoreB,
             winnerId: m?.winnerId ?? null,
-            completedAt: m ? (m.completedAt || m.createdAt || null) : null,
-            ...rowVersions(id, m, sideA, sideB),
         };
     }
 
@@ -1866,13 +2049,15 @@
         const lid = linkTeamId(sideA?.querySelector('a[href^="/team/"]')) ?? m?.teamAId ?? null;
         const rid = linkTeamId(sideB?.querySelector('a[href^="/team/"]')) ?? m?.teamBId ?? null;
         const fromCache = tid => !m || !tid ? null : tid === m.teamAId ? (m.teamAVersion ?? null) : tid === m.teamBId ? (m.teamBVersion ?? null) : null;
-        const lv = fromCache(lid) ?? verOf(id, lid), rv = fromCache(rid) ?? verOf(id, rid);
+        const version = tid => {
+            const v = fromCache(tid) ?? verOf(id, tid);
+            return validVersion(v) ? Number(v) : null;
+        };
+        const lv = version(lid), rv = version(rid);
         return {
             teamAId: lid, teamBId: rid,
-            teamAVersion: lv != null ? Number(lv) : null,
-            teamBVersion: rv != null ? Number(rv) : null,
-            leftVer: lv != null ? Number(lv) : null,
-            rightVer: rv != null ? Number(rv) : null,
+            teamAVersion: lv, teamBVersion: rv,
+            leftVer: lv, rightVer: rv,
         };
     }
 
@@ -1901,7 +2086,118 @@
             if (r.winnerId ? r.winnerId === aId : sa > sb) winsA++;
             else if (r.winnerId ? r.winnerId === bId : sb > sa) winsB++;
         }
-        return `${recs.length} unrated matches: ${recs[0].teamAName} ${mapsA}-${mapsB} ${recs[0].teamBName} on maps, ${winsA}-${winsB} in matches`;
+        const score = `${mapsA}-${mapsB}`;
+        const title = `${recs.length} unrated matches: ${recs[0].teamAName} ${score} ${recs[0].teamBName} on maps, ${winsA}-${winsB} in matches`;
+        return { score, title, margin: mapsA - mapsB };
+    }
+
+    function runResult(head, margin) {
+        if (!margin) return 'tie';
+        const { row, teamAId: left, teamBId: right } = head;
+        // Matches of interest always puts us on the left, even on an opponent's page.
+        const path = globalThis.location?.pathname || '';
+        const team = path.match(/^\/team(?:\/([^/]+))?\/?$/);
+        let focus = row.closest('[data-fpt-interest]') ? left : team && (team[1] || viewerTeamId);
+        if (!focus && /^\/matches\/?$/.test(path)) {
+            const q = parseMatchesSearch();
+            if (q.myTeamLeft) focus = viewerTeamId;
+            else if (q.teamIdsLeft.length === 1) focus = q.teamIdsLeft[0];
+        }
+        if (focus !== left && focus !== right) {
+            // A native tint can identify the perspective even before viewer data arrives.
+            const tint = row.className.match(/(?:^|\s)bg-(green|red)-500\/8(?:\s|$)/);
+            focus = tint && head.scoreA !== head.scoreB
+                ? ((tint[1] === 'green') === (head.scoreA > head.scoreB) ? left : right)
+                : viewerTeamId;
+        }
+        return (focus === right ? -margin : margin) > 0 ? 'win' : 'loss';
+    }
+
+    // Keep match records out of DOM attributes. Refresh only the markers on edits.
+    const markerMatches = new WeakMap();
+    function refreshDirections() {
+        for (const marker of document.querySelectorAll('[data-fpt-direction]')) {
+            const list = markerMatches.get(marker);
+            if (list) paintDirection(list[0].row, list);
+        }
+    }
+
+    function openDirections(list = []) {
+        const match = list.length === 1 ? list[0] : null;
+        const status = h('p', { role: 'status', class: CLS.meta });
+        const current = h('p', { class: CLS.meta });
+        const button = (label, onclick) => h('button', { type: 'button', class: CLS.select, onclick }, label);
+        const update = message => {
+            if (match) {
+                const info = directionInfo(match);
+                setText(current, info.direction + ' · ' + info.source);
+            }
+            setText(status, message);
+            if (message) refreshDirections();
+        };
+        const choose = value => {
+            try { setManualDirection(match, value); }
+            catch { setText(status, 'Could not save this change locally.'); return; }
+            update(value ? 'Saved locally.' : 'Override cleared.');
+        };
+        const pickFile = () => {
+            const input = h('input', { type: 'file', accept: '.json,application/json', onchange: async () => {
+                const file = input.files[0];
+                if (!file) return;
+                let added;
+                try { added = importOutgoing(await file.text()); }
+                catch {
+                    setText(status, 'Import failed. Check the version, UUIDs and browser storage. Nothing added.');
+                    return;
+                }
+                update('Added ' + added + ' new outgoing IDs locally.');
+            } });
+            input.click();
+        };
+        const dialog = h('dialog', {
+            class: 'm-auto rounded-md border bg-background text-foreground p-4 text-sm',
+            'aria-label': 'Scrim direction', onclose: () => dialog.remove(),
+        }, h('div', { class: CLS.section },
+            h('h2', { class: CLS.h2 }, 'Scrim direction · your team'),
+            match ? [h('p', { class: CLS.meta }, match.teamAName + ' vs ' + match.teamBName + ' · ' + match.scoreA + '–' + match.scoreB),
+                current, h('div', { class: CLS.ctlRow },
+                    directions.map(d => button(d, () => choose(d))), button('Clear override', () => choose(null)))]
+                : h('p', {}, '↗ Outgoing · ↙ Incoming · ? Unknown'),
+            !match && h('p', {}, 'Expand folded runs and select a direction marker to edit one match.'),
+            h('p', { class: CLS.meta }, 'Import your team’s outgoing IDs from autoscrim issue records. Stored in this browser only.'),
+            h('code', { class: CLS.meta }, '{"version":1,"outgoing":["UUID", …]}'),
+            h('div', { class: CLS.ctlRow }, button('Import local JSON', pickFile), button('Close', () => dialog.close())),
+            status));
+        document.body.append(dialog);
+        update('');
+        dialog.showModal();
+    }
+
+    function paintDirection(row, list) {
+        const cell = row.children[5];
+        if (!cell) return;
+        let marker = cell.querySelector('[data-fpt-direction]');
+        const info = list.map(directionInfo);
+        if (info.some(x => !x)) { marker?.remove(); return; }
+        const counts = directions.map(d => info.filter(x => x.direction === d).length);
+        if (!marker) {
+            marker = h('button', {
+                type: 'button', 'data-fpt-direction': '', class: 'text-[10px] font-medium shrink-0 underline cursor-pointer',
+                onclick: e => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    const matches = markerMatches.get(e.currentTarget);
+                    if (matches && matches.every(m => rowMatchId(m.row) === m.id)) openDirections(matches);
+                },
+            });
+            cell.prepend(marker);
+        }
+        markerMatches.set(marker, list);
+        setText(marker, counts.map((n, i) => n ? ['↗', '↙', '?'][i] + (list.length > 1 ? n : '') : '').filter(Boolean).join(' '));
+        const description = counts.map((n, i) => n ? directions[i] + ': ' + n : '').filter(Boolean).join(', ');
+        const action = list.length === 1 ? info[0].source + ' · Edit direction or import JSON' : 'Expand to edit individually or click to import JSON';
+        setAttr(marker, 'title', description + ' · ' + action);
+        setAttr(marker, 'aria-label', description + ' · ' + action);
     }
 
     function clearRunHead(row) {
@@ -1909,14 +2205,45 @@
         row.querySelectorAll('[data-fpt-fold]').forEach(el => el.removeAttribute('data-fpt-fold'));
     }
 
+    function paintHistoryFilter(rec, m) {
+        const { row, id } = rec;
+        const hidden = giftOnly(m, rec);
+        setAttr(row, 'data-fpt-gift', hidden ? 'hidden' : null);
+        const cell = row.children[5];
+        let note = cell.querySelector('[data-fpt-official]');
+        if (hidden || !rec.gift) { note?.remove(); return; }
+        // Keep the official score with its crown, tint and rating change.
+        // Show the eligible subset only when every result is accounted for.
+        const source = evidenceFor(id);
+        const games = source?.games;
+        let label = 'All modes';
+        if (games && games.length === rec.scoreA + rec.scoreB && distinctGames(games) && games.some(isGiftRun)
+            && games.every(g => !unresolvedGame(source, g))
+            && [source.teamAId, source.teamBId].every(t => t && (t === rec.teamAId || t === rec.teamBId))) {
+            const flip = source.teamBId === rec.teamAId;
+            const score = eligibleScore(source, games);
+            const wins = games.map(g => g.winnerId || (g.winnerSide === 'a' ? source.teamAId
+                : g.winnerSide === 'b' ? source.teamBId : null));
+            if (score.a + score.b && rec.teamAId && rec.teamBId && rec.teamAId !== rec.teamBId
+                && wins.filter(id => id === rec.teamAId).length === rec.scoreA
+                && wins.filter(id => id === rec.teamBId).length === rec.scoreB) {
+                label = (flip ? score.b + '-' + score.a : score.a + '-' + score.b) + ' eligible';
+            }
+        }
+        if (!note) {
+            note = h('span', { 'data-fpt-official': '', class: 'text-[10px] shrink-0',
+                title: 'The main score is the official result including all modes.' });
+            cell.prepend(note);
+        }
+        setText(note, label);
+    }
+
     const checkingGames = new Set();
     const rowChecks = workPool(GAMES_CONC, async m => {
         try { await getMatchGames(m); }
         finally {
-            if (matchScores.has(m.id)) {
-                checkingGames.delete(m.id);
-                queueMatchNotification();
-            } else {
+            if (matchScores.has(m.id)) checkingGames.delete(m.id);
+            else {
                 // Avoid a rapid retry loop while the list is being repainted.
                 setTimeout(() => { checkingGames.delete(m.id); queueMatchNotification(); }, POLL_MS);
             }
@@ -1924,18 +2251,33 @@
     });
 
     function enhanceMatchList(container) {
-        const rows = [...container.children].filter(isNativeMatchRow);
         const recs = [];
-        for (const row of rows) {
+        for (const row of container.children) {
+            if (!isNativeMatchRow(row) || row.children.length < 6) {
+                setAttr(row, 'data-fpt-gift', null);
+                setAttr(row, 'data-fpt-fold', null);
+                row.querySelector('[data-fpt-official]')?.remove();
+                clearRunHead(row);
+                setAttr(row, 'data-fpt-result', null);
+                row.querySelector('[data-fpt-direction]')?.remove();
+                continue;
+            }
             setAttr(row, 'data-fpt-row', '');
             const rec = rowRecord(row);
             if (rec.id && (rec.leftVer == null || rec.rightVer == null) && (rec.status === 'complete' || !rec.cached)) requestMatchDetail(rec.id);
             paintRowVersion(row.children[0], rec.leftVer, rec.id, true);
             paintRowVersion(row.children[4], rec.rightVer, rec.id);
-            if (settings.foldRuns && isUnrated(rec) && rec.status === 'complete' && !rec.gift && !matchScores.has(rec.id)) {
+            const m = matchCache.get(rec.id) || rec;
+            // Summary maps can resolve even when the games request fails.
+            for (const xs of [m.games, m.maps, m.mapNames]) {
+                if (Array.isArray(xs)) for (const x of xs) {
+                    if (!isGiftRun(x) && !explicitlyRegular(x)) resolveMode(mapNameOf(x) || x?.name);
+                }
+            }
+            paintHistoryFilter(rec, m);
+            if (rec.status === 'complete' && !matchScores.has(rec.id) && !row.hasAttribute('data-fpt-gift')) {
                 rec.pendingGames = true;
-                const m = matchCache.get(rec.id) || rec;
-                if (rec.id && !checkingGames.has(rec.id)) {
+                if (rec.id && !checkingGames.has(rec.id) && !row.closest('[data-fpt-interest]')) {
                     checkingGames.add(rec.id);
                     rowChecks.push(m);
                 }
@@ -1947,12 +2289,16 @@
             const list = run.matches;
             const head = list[0].row;
             if (list.length < 2) {
+                setAttr(head, 'data-fpt-result', null);
+                paintDirection(head, list);
+                paintRunScore(list[0]);
                 clearRunHead(head);
                 setAttr(head, 'data-fpt-fold', null);
                 continue;
             }
-            const key = list[list.length - 1].id;
+            const key = list[0].id;
             const open = openRuns.has(key);
+            paintDirection(head, open ? [list[0]] : list);
             setAttr(head, 'data-fpt-fold', null);
             const metaCell = head.children[5];
             const nativeBadge = metaCell?.querySelector('[title^="Unrated match"]');
@@ -1972,20 +2318,32 @@
                 });
                 metaCell.prepend(badge);
             }
+            const summary = runSummary(list);
             if (badge) {
                 setAttr(badge, 'data-key', key);
+                setAttr(badge, 'aria-expanded', String(open));
                 setText(badge, `${list.length}x ${open ? '▾' : '▸'}`);
-                setAttr(badge, 'title', runSummary(list) + (open ? ' (click to fold)' : ' (click to expand)'));
+                setAttr(badge, 'title', summary.title + (open ? ' (click to fold)' : ' (click to expand)'));
             }
             if (nativeBadge) setAttr(nativeBadge, 'data-fpt-fold', 'hidden');
-            for (let i = 1; i < list.length; i++) {
-                clearRunHead(list[i].row);
-                setAttr(list[i].row, 'data-fpt-fold', open ? null : 'hidden');
+            for (const rec of list) {
+                // Verified groups can have a cached score before native text hydrates.
+                const collapsed = !open && rec === list[0];
+                setAttr(rec.row, 'data-fpt-result', collapsed ? runResult(rec, summary.margin) : null);
+                paintRunScore(rec, collapsed ? summary.score : `${rec.scoreA}-${rec.scoreB}`);
+                if (rec === list[0]) continue;
+                paintDirection(rec.row, [rec]);
+                clearRunHead(rec.row);
+                setAttr(rec.row, 'data-fpt-fold', open ? null : 'hidden');
             }
         }
     }
 
     function scanMatchLists() {
+        if (!/^\/(team(?:\/[^/]+)?|matches)\/?$/.test(location.pathname)) {
+            cleanupMatchLists();
+            return;
+        }
         const main = document.querySelector('main#main-content') || document.querySelector('main');
         const found = new Set();
         if (main) {
@@ -1994,18 +2352,26 @@
             }
         }
         for (const [c, hk] of listHooks) {
-            if (!found.has(c) || !c.isConnected) { hk.mo.disconnect(); listHooks.delete(c); }
+            if (!found.has(c) || !c.isConnected) cleanupMatchList(c, hk);
         }
         for (const c of found) {
-            if (listHooks.has(c)) continue;
-            const hk = { queued: false, mo: null };
+            const page = location.pathname + location.search;
+            const existing = listHooks.get(c);
+            if (existing) {
+                if (existing.page !== page) {
+                    existing.page = page;
+                    enhanceMatchList(c);
+                }
+                continue;
+            }
+            const hk = { queued: false, mo: null, page };
             hk.mo = new MutationObserver(() => {
                 if (hk.queued) return;
                 hk.queued = true;
-                requestAnimationFrame(() => { hk.queued = false; if (c.isConnected) enhanceMatchList(c); });
+                requestAnimationFrame(() => { hk.queued = false; if (c.isConnected && listHooks.get(c) === hk) enhanceMatchList(c); });
             });
             // subtree: React re-renders a row's insides (or reuses a row for another match) without touching the list itself
-            hk.mo.observe(c, { childList: true, subtree: true, attributes: true, attributeFilter: ['href'] });
+            hk.mo.observe(c, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['href', 'class', 'title'] });
             listHooks.set(c, hk);
             enhanceMatchList(c);
         }
@@ -2013,15 +2379,21 @@
 
     matchCacheListeners.add(() => { for (const c of listHooks.keys()) if (c.isConnected) enhanceMatchList(c); });
 
-    function cleanupMatchLists() {
-        for (const [c, hk] of listHooks) {
-            hk.mo.disconnect();
-            c.querySelectorAll('[data-fpt-ver], [data-fpt-run]').forEach(el => el.remove());
-            c.querySelectorAll('[data-fpt-fold], [data-fpt-row]').forEach(el => { el.removeAttribute('data-fpt-fold'); el.removeAttribute('data-fpt-row'); });
+    function cleanupMatchList(c, hk) {
+        hk.mo.disconnect();
+        listHooks.delete(c);
+        for (const row of c.children) {
+            setAttr(row, 'data-fpt-gift', null);
+            setAttr(row, 'data-fpt-result', null);
+            if (isNativeMatchRow(row) && paintedScores.has(row.children[2])) paintRunScore(rowRecord(row));
         }
-        listHooks.clear();
+        c.querySelectorAll('[data-fpt-ver], [data-fpt-run], [data-fpt-direction], [data-fpt-official]').forEach(el => el.remove());
+        c.querySelectorAll('[data-fpt-fold], [data-fpt-row]').forEach(el => { el.removeAttribute('data-fpt-fold'); el.removeAttribute('data-fpt-row'); });
     }
 
+    function cleanupMatchLists() {
+        for (const [c, hk] of listHooks) cleanupMatchList(c, hk);
+    }
 
     // ---------------------------------------------------------------- Ladder (/ladder): tighter rows + real "vs" column
     // The column is a <th>/<td> pair inserted directly after the native "Rating" cell, in the header and in every body row,
@@ -2491,28 +2863,35 @@
                             h('span', { class: 'text-muted-foreground/60 text-right text-xs whitespace-nowrap overflow-hidden' }, t ? agoTxt(t) : '')),
                     );
                 }
-                function paintH2H() {
-                    let w = 0, l = 0;
-                    for (const m of h2h) {
+                let rendered = [];
+                function paintH2H(refresh = false) {
+                    if (dead) return;
+                    const visible = visibleHistory(h2h);
+                    let w = 0, l = 0, pending = false;
+                    for (const m of visible) {
                         if (m.status !== 'complete') continue;
                         const weA = m.teamAId === mine.teamId;
-                        const score = matchScores.get(m.id);
-                        if (!score) continue;
+                        const score = historyScore(m);
+                        if (!score) { pending = true; continue; }
                         w += weA ? score.a : score.b;
                         l += weA ? score.b : score.a;
                     }
-                    const pending = h2h.some(m => m.status === 'complete' && !matchScores.has(m.id));
-                    const provisional = h2h.some(m => matchScores.get(m.id)?.provisional);
-                    const totals = pending && busy ? 'loading game totals…' : `${w}-${l} in eligible games${pending ? ' (partial)' : ''}${provisional ? ' (provisional)' : ''}`;
-                    setText(iMeta, h2h.length ? `${h2h.length} matches, ${totals}` : '');
+                    const provisional = visible.some(m => matchScores.get(m.id)?.provisional);
+                    const totals = pending && busy ? 'loading game totals…' : `${w}-${l} in eligible games${pending ? ' (partial)' : ''}${provisional ? ' (uncertain games omitted)' : ''}`;
+                    setText(iMeta, visible.length ? `${visible.length} matches, ${totals}` : '');
+                    if (refresh && rendered.length === visible.length && rendered.every((m, i) => m === visible[i])) return;
+                    rendered = visible;
                     ic.body.replaceChildren(
-                        h2h.length
-                            ? h('div', { class: 'border rounded-md max-h-[60vh] overflow-y-auto' }, h2h.map(nativeH2HRow))
-                            : emptyMsg(busy ? 'Loading…' : `No matches between your team and ${teamName} yet.`),
+                        visible.length
+                            ? h('div', { class: 'border rounded-md max-h-[60vh] overflow-y-auto' }, visible.map(nativeH2HRow))
+                            : emptyMsg(busy ? 'Loading…' : `No eligible matches between your team and ${teamName} yet.`),
                         ...(done || !h2h.length ? [] : [more]),
                     );
                     scanMatchLists();
                 }
+                const refreshHistory = () => paintH2H(true);
+                matchCacheListeners.add(refreshHistory);
+                destroyFns.push(() => matchCacheListeners.delete(refreshHistory));
                 async function loadH2H() {
                     if (busy || done) return;
                     busy = true;
@@ -2712,7 +3091,7 @@
             body.replaceChildren(...parts);
         }
 
-        return { el, paint, setPair(p) { pair = p; paint(true); } };
+        return { el, ctl, paint, setPair(p) { pair = p; paint(true); } };
     }
 
     function enhanceMatches() {
@@ -2790,6 +3169,9 @@
         Promise.all([getMe(), getLadderMap()]).then(([m, lmap]) => {
             if (dead) return;
             myTeamId = m.teamId;
+            if (myTeamId) panel.ctl.append(h('button', {
+                type: 'button', class: CLS.select, onclick: () => openDirections(),
+            }, 'Import scrim directions'));
             ladderMapRef.map = lmap;
             syncPair();
             ensureStats().then(() => { if (!dead) panel.paint(); });
@@ -3617,8 +3999,12 @@
         const style = document.createElement('style');
         style.id = 'fpt-style';
         style.textContent = `
-[data-fpt-fold="hidden"] { display: none !important; }
+[data-fpt-gift="hidden"], [data-fpt-fold="hidden"] { display: none !important; }
 [data-fpt-run] { cursor: pointer; }
+/* Mirror bg-green-500/8 and bg-red-500/8 without replacing hydrated row classes. */
+[data-fpt-result="win"]:not(:hover) { background-color: color-mix(in oklab, var(--color-green-500, #22c55e) 8%, transparent) !important; }
+[data-fpt-result="loss"]:not(:hover) { background-color: color-mix(in oklab, var(--color-red-500, #ef4444) 8%, transparent) !important; }
+[data-fpt-result="tie"]:not(:hover) { background-color: transparent !important; }
 [data-fpt-mode]::after { content: attr(data-fpt-mode); font-size: 0.9em; opacity: 0.8; }
 [data-fpt-interest] { position: sticky; top: 0; z-index: 10; background-color: var(--card, Canvas); max-height: 75vh; overflow-y: auto; }
 table[data-fpt-dense] > thead > tr > th { height: 1.75rem !important; padding-top: 0 !important; padding-bottom: 0 !important; }
@@ -3691,7 +4077,15 @@ main[data-fpt-pred] > :not([data-fpt-root]) { display: none !important; }
             mapNormWR,
             normWR,
             aggregateTurrets,
+            historyScore,
             foldRuns,
+            runSummary,
+            getMe,
+            sendQuickChallenge,
+            scrimDirection,
+            importOutgoing,
+            setManualDirection,
+            directionInfo,
             leastDataMaps,
             seriesP,
             bracketOrder,
@@ -3714,6 +4108,8 @@ main[data-fpt-pred] > :not([data-fpt-root]) { display: none !important; }
             paintLadderTable,
             checkTableAlignment,
             enhanceMatchList,
+            visibleHistory,
+            scanMatchLists,
             rowRecord,
             matchCache,
             teamVer,

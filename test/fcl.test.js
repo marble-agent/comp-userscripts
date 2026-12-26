@@ -7,12 +7,14 @@ class Element {
     attrs = new Map();
     children = [];
     append(...xs) { this.children.push(...xs); }
-    prepend(x) { this.children.unshift(x); }
+    prepend(x) { this.children.unshift(x); x.parentElement = this; }
+    remove() { this.parentElement.children = this.parentElement.children.filter(x => x !== this); }
     setAttribute(k, v) { this.attrs.set(k, v); }
     hasAttribute(k) { return this.attrs.has(k); }
     getAttribute(k) { return this.attrs.get(k); }
     removeAttribute(k) { this.attrs.delete(k); }
     closest() { return null; }
+    addEventListener(type, fn) { this[type] = fn; }
     get textContent() { return this.children.map(x => x.textContent ?? x).join(''); }
     set textContent(s) { this.children = [s]; }
 }
@@ -83,14 +85,14 @@ test('UR blocks merge across intervening opponents and rated rows with reversed 
     const other = { teamBId: 'c' };
     const reversed = { teamAId: 'b', teamBId: 'a', teamAVersion: 2, teamBVersion: 1 };
     assert.deepEqual(groups([{}, {}, other, { rated: true }, reversed, {}, other]), [[0, 1, 4, 5], [2, 6], [3]]);
-    for (const x of [{ teamAVersion: 3 }, { teamBVersion: null }, { status: 'running' }, { completedAt: match.completedAt - 7200000 }]) {
+    for (const x of [{ teamAVersion: 3 }, { teamBVersion: null }, { status: 'running' }]) {
         assert.deepEqual(groups([{}, x]), [[0], [1]]);
     }
 });
 
-test('Gift Run, mixed matches and pending checks stay standalone and split UR blocks', () => {
+test('Gift Run, mixed matches and pending checks stay standalone without splitting eligible UR blocks', () => {
     for (const x of [{ game_mode: 'gift run' }, { games: [regular, gift] }, { gift: true }, { pendingGames: true }]) {
-        assert.deepEqual(groups([{}, {}, x, {}, {}]), [[0, 1], [2], [3, 4]]);
+        assert.deepEqual(groups([{}, {}, x, {}, {}]), [[0, 1, 3, 4], [2]]);
     }
 });
 
@@ -113,7 +115,7 @@ test('pool and game metadata label tables, tooltips and native labels without ch
     const names = f.indexMaps([{ name: 'Ice', mode: 'gift_run' }, { mapName: 'Rock', gameMode: 'kingOfHill' }, 'Plain']);
     assert.deepEqual(names, ['Ice', 'Rock', 'Plain']);
     assert.equal(f.extractGameRec(match, { mapName: 'Ice' }, 'a'), null);
-    assert.deepEqual(groups([{}, { mapNames: ['Ice'] }, {}]), [[0], [1], [2]]);
+    assert.deepEqual(groups([{}, { mapNames: ['Ice'] }, {}]), [[0, 2], [1]]);
     assert.equal(f.mapLabel('Plain'), 'Plain');
     assert.equal(f.mapLabel('Rock'), 'Rock (King Of Hill)');
     const g = f.compactGame({ map: { name: 'Lake', mode: 'control_point' }, winnerSide: 'a' });
@@ -152,7 +154,7 @@ test('real serialized Gift Run and alternate endings stay out of scores, records
         for (const g of alternate) {
             assert.equal(f.mapLabel(g.mapName), g.mapName + ' (Gift Run)');
             for (const side of [m.teamAId, m.teamBId]) assert.equal(f.extractGameRec(m, g, side), null);
-            assert.deepEqual(groups([{}, { games: [g] }, {}]), [[0], [1], [2]]);
+            assert.deepEqual(groups([{}, { games: [g] }, {}]), [[0, 2], [1]]);
         }
     }
 });
@@ -165,12 +167,12 @@ test('real collections identify event maps independently of result and rotation'
     assert.deepEqual(normal.collections, ['Rotation 6']);
     f.indexMaps([{ ...event, name: 'additional' }, normal, { name: 'gift_shop', collections: ['Gift Run practice'] }]);
     assert.equal(f.mapLabel('additional'), 'additional (Gift Run)');
-    assert.deepEqual(groups([{}, { mapNames: ['additional'] }, {}]), [[0], [1], [2]]);
+    assert.deepEqual(groups([{}, { mapNames: ['additional'] }, {}]), [[0, 2], [1]]);
     for (const mapName of ['snofnugg', 'gift_shop', 'gift_run', 'unknown']) {
         const g = { mapName, winnerSide: 'b', winCondition: 'core_destroyed' };
         assert.equal(f.mapLabel(mapName), mapName);
         assert.ok(f.extractGameRec(match, g, 'b'));
-        assert.deepEqual(groups([{}, { games: [g] }, {}]), [[0, 1, 2]]);
+        assert.deepEqual(groups([{}, { games: [g] }, {}]), [[0, 2], [1]]);
     }
     assert.equal(f.extractGameRec(match, { mapName: 'unknown', winCondition: 'presents_delivered' }, 'a'), null);
     assert.equal(f.mapLabel('unknown'), 'unknown');
@@ -197,7 +199,7 @@ test('file modes resolve before scoring, deduplicate and degrade to plain names'
     })));
     const m = { ...match, id: 'files' };
     const games = await f.getMatchGames(m);
-    assert.deepEqual(f.matchScores.get(m.id), { a: 0, b: 4, gift: true, provisional: true });
+    assert.deepEqual(f.matchScores.get(m.id), { a: 0, b: 4, gift: true, provisional: true, confirmed: { a: 0, b: 2, gift: true } });
     assert.equal(downloads.filter(url => url.endsWith('=duell')).length, 1);
     assert.ok(downloads.includes('/api/maps/download?name=new%20event'));
     assert.equal(f.mapLabel('new event'), 'new event (Gift Run)');
@@ -211,10 +213,10 @@ test('file modes resolve before scoring, deduplicate and degrade to plain names'
     assert.match(f.vsCellInfo('a', new Map([['a', recs]]), 'b').title, /duell \(Capture the flag\)/);
 });
 
-test('UR requires known times and respects explicit rated status and version changes', () => {
-    assert.deepEqual(groups([{}, { completedAt: null }, {}]), [[0], [1], [2]]);
+test('UR spans missing timestamps and respects explicit rated status and version changes', () => {
+    assert.deepEqual(groups([{}, { completedAt: null }, {}]), [[0, 1, 2]]);
     assert.deepEqual(groups([{}, { rated: true, triggeredBy: 'unrated' }, {}]), [[0, 2], [1]]);
-    assert.deepEqual(groups([{}, { teamBVersion: 3 }, {}]), [[0], [1], [2]]);
+    assert.deepEqual(groups([{}, { teamBVersion: 3 }, {}]), [[0, 2], [1]]);
 });
 
 test('seven Gift Run wins cannot create a field predictor pair even on resignation', async () => {
@@ -250,10 +252,12 @@ function installation() {
         queueMicrotask(() => req.onsuccess());
         return req;
     }
-    function reload() {
+    function reload(location, browser = {}) {
         const context = {
-            window, document, AbortController, clearTimeout, __FPT_NO_BOOT__: true, __FPT_TEST_HOOK__: true,
+            location, URLSearchParams,
+            window, document, ...browser, AbortController, clearTimeout, __FPT_NO_BOOT__: true, __FPT_TEST_HOOK__: true,
             setTimeout(fn, ms) {
+                if (ms === 50 && browser.MutationObserver) queueMicrotask(fn);
                 if (ms === 300) queueMicrotask(fn); // flush IndexedDB writes
                 return 1;
             },
@@ -386,4 +390,564 @@ test('install and automatic update URLs follow the fork’s fcl branch', () => {
         assert.equal(source.split('\n').find(line => line.includes('@' + field)).trim().split(/\s+/).pop(), url);
     }
     assert.equal(readme.split('](' + url + ')').length - 1, 2);
+});
+
+test('same team/version pairs reunite over long gaps, with versions bound to team IDs', () => {
+    const changed = { teamBVersion: 3 };
+    const swappedVersions = { teamAVersion: 2, teamBVersion: 1 };
+    const older = { completedAt: match.completedAt - 3 * 864e5 };
+    assert.deepEqual(groups([{}, changed, swappedVersions, { teamAId: 'c' }, older, changed]),
+        [[0, 4], [1, 5], [2], [3]]);
+    for (const x of [{ provisional: true }, { teamBVersion: NaN }, { teamAVersion: '' },
+        { teamAId: null }, { games: [{ mapName: 'unverified', gameMode: 'Standard' }] }]) {
+        assert.deepEqual(groups([{}, x, {}, x]), [[0, 2], [1], [3]]);
+    }
+});
+
+test('challenge direction requires a successful matching receipt and the current team', async () => {
+    const { reload } = installation();
+    async function as(team) {
+        replies.set(hashes.teamCurrent, { team });
+        const client = reload();
+        await client.getMe();
+        return client;
+    }
+    const sender = await as({ id: 'a' });
+    const reversed = { ...match, teamAId: 'b', teamBId: 'a' };
+    assert.equal(sender.scrimDirection({ ...match, triggeredBy: 'unrated' }), '');
+    replies.set(hashes.createChallenge, { error: 'failed', matchId: match.id });
+    await sender.sendQuickChallenge('b');
+    assert.equal(sender.scrimDirection(match), '');
+    replies.set(hashes.createChallenge, { matchId: match.id });
+    await sender.sendQuickChallenge('b');
+    assert.equal(sender.scrimDirection(reversed), 'Outgoing');
+    for (const change of [{ rated: true }, { teamBId: 'c' }, { id: 'untracked' }]) {
+        assert.equal(sender.scrimDirection({ ...match, ...change }), '');
+    }
+    assert.equal((await as({ id: 'a' })).scrimDirection(match), 'Outgoing');
+    assert.equal((await as({ id: 'b' })).scrimDirection(reversed), 'Incoming');
+    assert.equal((await as({ id: 'c' })).scrimDirection(match), '');
+    assert.equal((await as(null)).scrimDirection(match), '');
+});
+
+test('history retains confirmed games only, even from cached mixed responses', async () => {
+    const { reload } = installation();
+    replies.set(hashes.mapsPool, []);
+    replies.set(hashes.matchGames, [gift, { ...regular, gameMode: 'Economy' },
+        { mapName: 'unverified', gameMode: 'Standard', winnerSide: 'a' }]);
+    for (const expectedRequests of [1, 0]) {
+        const client = reload();
+        await client.getMatchGames(match);
+        const score = client.historyScore(match);
+        assert.deepEqual([score.a, score.b, score.gift], [0, 1, true]);
+        assert.equal(client.net.matchGames, expectedRequests);
+        replies.delete(hashes.matchGames);
+    }
+});
+
+function nativeRow(id, left, right, score) {
+    const row = new Element();
+    row.tagName = 'A';
+    row.className = 'grid-cols-[1fr_2.5rem_auto_2.5rem_1fr_7.5rem]';
+    row.setAttribute('href', '/match/' + id);
+    const side = team => {
+        const link = new Element();
+        link.setAttribute('href', '/team/' + team);
+        link.textContent = team.toUpperCase();
+        return { querySelector: selector => selector.startsWith('a[') ? link : null };
+    };
+    const meta = new Element();
+    meta.querySelector = selector => meta.children.find(el => el.hasAttribute(selector.slice(1, -1)));
+    row.append(side(left), new Element(), { textContent: score }, new Element(), side(right), meta);
+    row.querySelector = meta.querySelector;
+    row.querySelectorAll = () => [];
+    return row;
+}
+
+test('collapsed tint follows aggregate maps, native perspective and late eligibility changes', () => {
+    f.injectStyle();
+    assert.match(document.head.textContent, /\[data-fpt-result="win"\][^}]*--color-green-500[^}]*8%/);
+    assert.match(document.head.textContent, /\[data-fpt-result="loss"\][^}]*--color-red-500[^}]*8%/);
+    assert.match(document.head.textContent, /\[data-fpt-result="tie"\][^}]*background-color: transparent/);
+    const location = { pathname: '/matches', search: '' };
+    const client = installation().reload(location);
+    const head = nativeRow('one', 'a', 'b', '2-5');
+    const tail = nativeRow('two', 'b', 'a', '1-6');
+    head.className += ' hover:bg-muted/50 bg-red-500/8';
+    tail.className += ' bg-green-500/8';
+    const list = { children: [head, tail] };
+    const paint = () => client.enhanceMatchList(list);
+    const result = row => row.getAttribute('data-fpt-result');
+    for (const [id, a, b] of [['one', 2, 5], ['two', 6, 1]]) {
+        client.harvest({ ...match, id, scoreA: a, scoreB: b, winnerId: a > b ? 'a' : 'b' });
+        client.matchScores.set(id, { a, b });
+    }
+    paint();
+    const badge = head.querySelector('[data-fpt-run]');
+    const toggle = () => badge.click({ currentTarget: badge, preventDefault() {}, stopPropagation() {} });
+    assert.equal(head.children[2].textContent, '8-6');
+    assert.equal(result(head), 'win');
+    assert.equal(result(tail), undefined);
+    assert.match(badge.getAttribute('title'), /1-1 in matches/);
+    let writes = 0;
+    head.setAttribute = (key, value) => { writes++; head.attrs.set(key, value); };
+    head.removeAttribute = key => { writes++; head.attrs.delete(key); };
+    paint();
+    assert.equal(writes, 0);
+    toggle();
+    assert.equal(result(head), undefined);
+    assert.equal(head.children[2].textContent, '2-5');
+    assert.match(head.className, /bg-red-500\/8/);
+    assert.match(tail.className, /bg-green-500\/8/);
+    toggle();
+
+    // Native styling can hydrate separately from the score, including a right-side focus.
+    head.className = head.className.replace('bg-red-', 'bg-green-');
+    paint();
+    assert.equal(result(head), 'loss');
+    tail.children[2] = { textContent: '2-5' };
+    paint();
+    assert.equal(head.children[2].textContent, '7-7');
+    assert.equal(result(head), 'tie');
+    toggle();
+    assert.equal(result(head), undefined);
+    assert.match(head.className, /bg-green-500\/8/);
+    toggle();
+    tail.children[2].textContent = '1-6';
+    location.pathname = '/team/b';
+    paint();
+    assert.equal(result(head), 'loss');
+    location.pathname = '/matches';
+    location.search = '?teamIdsLeft=a&teamIdsRight=b';
+    paint();
+    assert.equal(result(head), 'win');
+    location.pathname = '/team/b';
+    head.closest = selector => selector === '[data-fpt-interest]' ? {} : null;
+    paint();
+    assert.equal(result(head), 'win');
+    client.matchScores.get('two').provisional = true;
+    paint();
+    assert.equal(result(head), undefined);
+    assert.equal(head.children[2].textContent, '2-5');
+    assert.match(head.className, /bg-green-500\/8/);
+});
+
+test('native list renders 11-3 across excluded rows, reopens in place and survives reload', async () => {
+    const { reload, set } = installation();
+    set('challenges-v1', { first: { from: 'a', to: 'b' } });
+    replies.set(hashes.teamCurrent, { team: { id: 'a' } });
+    replies.set(hashes.mapsPool, []);
+    const series = n => Array.from({ length: 7 }, (_, i) =>
+        ({ gameMode: 'Economy', winnerSide: i < n ? 'a' : 'b' }));
+    const data = [
+        ['first', series(5)], ['event', [gift, ...series(6).slice(1)]],
+        ['pending', [{ winnerSide: 'a' }, ...series(6).slice(1)]],
+        ['short', series(6).slice(1)], ['last', series(6)],
+    ];
+    for (const cold of [true, false]) {
+        const client = reload();
+        await client.getMe();
+        for (const [id, games] of data) {
+            const m = { ...match, id, scoreA: id === 'first' ? 5 : 6, scoreB: id === 'first' ? 2 : 1 };
+            client.harvest(m);
+            if (cold) replies.set(hashes.matchGames, games);
+            await client.getMatchGames(m);
+        }
+        replies.delete(hashes.matchGames);
+        assert.equal(client.net.matchGames, cold ? data.length : 0);
+        const rows = data.map(([id]) => id === 'last' ? nativeRow(id, 'b', 'a', '—')
+            : nativeRow(id, 'a', 'b', id === 'first' ? '5-2' : '6-1'));
+        let writes = 0, text = rows[0].children[2].textContent;
+        rows[0].children[2] = { get textContent() { return text; }, set textContent(v) { writes++; text = v; } };
+        const list = { children: rows };
+        client.enhanceMatchList(list);
+        const badge = rows[0].querySelector('[data-fpt-run]');
+        const scores = () => rows.map(r => r.children[2].textContent);
+        const results = () => rows.map(r => r.getAttribute('data-fpt-result'));
+        assert.deepEqual(results(), ['win', undefined, undefined, undefined, undefined]);
+        const toggle = () => badge.click({ currentTarget: badge, preventDefault() {}, stopPropagation() {} });
+        assert.equal(badge.textContent, '2x ▸');
+        assert.deepEqual(scores(), ['11-3', '6-1', '6-1', '6-1', '1-6']);
+        for (const row of rows.slice(1, 4)) {
+            assert.equal(row.querySelector('[data-fpt-run]'), undefined);
+            assert.equal(row.querySelector('[data-fpt-direction]'), undefined);
+        }
+        const original = client.rowRecord(rows[0]);
+        assert.deepEqual([original.scoreA, original.scoreB, original.pendingGames], [5, 2, false]);
+        // An observer callback must settle without rewriting the total or counting it again.
+        writes = 0;
+        client.enhanceMatchList(list);
+        assert.equal(writes, 0);
+        client.enhanceMatchList(list);
+        assert.equal(text, '11-3');
+        assert.equal(writes, 0);
+        assert.match(badge.getAttribute('title'), /A 11-3 B on maps, 2-0 in matches/);
+        const marker = rows[0].querySelector('[data-fpt-direction]');
+        assert.match(marker.getAttribute('title'), /^Outgoing: 1, Unknown: 1 · Expand/);
+        assert.deepEqual(rows.map(r => r.getAttribute('data-fpt-fold')), [undefined, undefined, undefined, undefined, 'hidden']);
+        toggle();
+        assert.equal(badge.textContent, '2x ▾');
+        assert.ok(results().every(v => v == null));
+        assert.deepEqual(scores(), ['5-2', '6-1', '6-1', '6-1', '1-6']);
+        assert.equal(rows[4].hasAttribute('data-fpt-fold'), false);
+        assert.match(marker.getAttribute('title'), /^Outgoing: 1 · Quick Challenge/);
+        assert.equal(rows[0].children[2].textContent, '5-2');
+        assert.equal(client.rowRecord(rows[4]).scoreA, 1);
+        toggle();
+        assert.equal(scores()[0], '11-3');
+        assert.equal(rows[4].getAttribute('data-fpt-fold'), 'hidden');
+
+        // Native hydration can update the text node or replace the entire score cell.
+        rows[0].children[2].textContent = '4-3';
+        client.enhanceMatchList(list);
+        assert.equal(scores()[0], '10-4');
+        toggle();
+        assert.equal(scores()[0], '4-3');
+        toggle();
+        rows[0].children[2] = { textContent: '5-2' };
+        client.enhanceMatchList(list);
+        assert.equal(scores()[0], '11-3');
+
+        list.children = [...rows].reverse();
+        client.enhanceMatchList(list);
+        assert.deepEqual(scores(), ['5-2', '6-1', '6-1', '6-1', '3-11']);
+        assert.deepEqual(results(), [undefined, undefined, undefined, undefined, 'win']);
+        assert.equal(rows[0].querySelector('[data-fpt-run]'), undefined);
+        assert.equal(rows[4].querySelector('[data-fpt-run]').textContent, '2x ▸');
+
+        // A late exclusion must dissolve the group and restore both native cells.
+        client.matchScores.get('last').gift = true;
+        client.enhanceMatchList(list);
+        assert.ok(results().every(v => v == null));
+        assert.equal(rows[0].querySelector('[data-fpt-run]'), undefined);
+        assert.equal(rows[4].querySelector('[data-fpt-run]'), undefined);
+        assert.equal(rows[0].hasAttribute('data-fpt-fold'), false);
+        assert.deepEqual(scores(), ['5-2', '6-1', '6-1', '6-1', '—']);
+    }
+});
+
+test('book detection distinguishes exact titanium, missing data, carryover and manual overrides', () => {
+    const client = installation().reload();
+    const games = client.stats.recs;
+    function loss(oppVer, oppTi, changes = {}) {
+        const id = 'game-' + games.length;
+        games.push({ id, mid: id, opp: 'b', oppVer, map: 'Arena', oppTi, res: 0,
+            cond: 'titanium_collected', turns: 1001, ...changes });
+    }
+    for (let i = 0; i < 3; i++) {
+        loss(1, 80, { cond: 'resigned', turns: 100 });
+        loss(2, i === 0 ? null : i);
+        loss(3, i);
+        loss(4, null, { turns: 999 });
+        loss(5, 80, { res: Number(i === 0) });
+    }
+    loss(6, 80, { cond: 'resigned' });
+    loss(7, 99);
+    loss(8, null);
+    loss(9, 99, { cond: 'resigned' });
+    const state = client.bookState();
+    assert.deepEqual(Array.from(state.flags, flag => flag.ver).sort((a, b) => a - b), [1, 2, 6, 7, 8]);
+    assert.equal(client.bookSplit(games).excl.length, 9);
+    client.settings.bookManual['b|Arena'] = false;
+    assert.equal(client.bookState().ids.size, 0);
+    client.settings.bookManual['b|Arena'] = true;
+    assert.equal(client.bookState().ids.size, games.length);
+    client.settings.hideBook = false;
+    assert.equal(client.bookSplit(games).excl.length, 0);
+    const fixtureGame = client.decodeSerovalResponse(giftResponse)[0];
+    assert.equal(client.sideTitanium(fixtureGame, 'b'), null);
+    assert.equal(client.sideTitanium({ stats: { b: { titanium: 80 } } }, 'b'), 80);
+});
+
+test('thin reversed history preserves side fields and cannot erase event evidence', () => {
+    const client = installation().reload();
+    client.harvest({ ...match, scoreA: 5, scoreB: 2, mapNames: ['snowdrift'] });
+    client.harvest({ id: match.id, teamAId: 'b', teamBId: 'a', mapNames: [] });
+    const row = client.rowRecord(nativeRow(match.id, 'b', 'a', '—'));
+    assert.deepEqual([row.leftVer, row.rightVer, row.scoreA, row.scoreB, row.gift], [2, 1, 2, 5, true]);
+});
+
+test('persisted versions alone do not authorize folding before games are verified', async () => {
+    const { reload, set } = installation();
+    set('matchver-v1', { cached: { a: 1, b: 2 } });
+    const client = reload();
+    const row = nativeRow('cached', 'b', 'a', '2-5');
+    row.querySelector = selector => selector.includes('Unrated match') ? {} : null;
+    const before = client.rowRecord(row);
+    assert.deepEqual([before.teamAVersion, before.teamBVersion, before.pendingGames], [2, 1, true]);
+    replies.set(hashes.matchGames, Array.from({ length: 7 }, (_, i) =>
+        ({ winnerId: i < 5 ? 'a' : 'b', gameMode: 'Economy' })));
+    await client.getMatchGames(before);
+    const after = client.rowRecord(row);
+    assert.equal(after.pendingGames, false);
+    const runs = client.foldRuns([before, after, { ...match, scoreA: 6, scoreB: 1 }]);
+    assert.equal(runs.length, 2);
+    assert.equal(client.runSummary(runs[1].matches).score, '3-11');
+});
+
+const issueId = '01234567-89ab-4cde-8fab-0123456789ab';
+const secondId = '12345678-89ab-4cde-8fab-0123456789ab';
+const outgoingJSON = (...outgoing) => JSON.stringify({ version: 1, outgoing });
+async function directionClient(reload, id = 'a') {
+    replies.set(hashes.teamCurrent, { team: { id } });
+    const client = reload();
+    await client.getMe();
+    return client;
+}
+
+test('local import validates the whole file, normalizes UUIDs and merges across reloads and tabs', async () => {
+    const { reload, get, set } = installation();
+    const receipt = { m: { from: 'a', to: 'b' } };
+    set('challenges-v1', receipt);
+    const client = await directionClient(reload);
+    const other = await directionClient(reload);
+    const issued = { ...match, id: issueId, teamAId: 'b', teamBId: 'a' };
+    assert.equal(other.scrimDirection(issued), '');
+    assert.equal(client.importOutgoing(outgoingJSON(issueId, issueId.toUpperCase(), issueId)), 1);
+    assert.equal(client.importOutgoing(outgoingJSON(issueId)), 0);
+    assert.equal(client.importOutgoing(outgoingJSON()), 0);
+    for (const raw of ['{', 'null', '[]', '{}', '{"version":1,"outgoing":"bad"}',
+        '{"version":2,"outgoing":[]}', '{"version":1,"outgoing":[],"extra":true}',
+        ...[42, null, {}, [issueId], 'nope', issueId + ' ', issueId.slice(1), 'g' + issueId.slice(1)]
+            .map(bad => outgoingJSON(secondId, bad))]) {
+        assert.throws(() => client.importOutgoing(raw));
+    }
+    assert.deepEqual(get('autoscrim-v1:a'), { version: 1, outgoing: [issueId] });
+    assert.equal(other.importOutgoing(outgoingJSON(secondId)), 1);
+    const restored = await directionClient(reload);
+    assert.equal(restored.directionInfo(issued).source, 'Autoscrim import');
+    assert.equal(restored.scrimDirection({ ...match, id: secondId }), 'Outgoing');
+    assert.equal(restored.scrimDirection(match), 'Outgoing');
+    assert.deepEqual(get('challenges-v1'), receipt);
+    assert.equal((await directionClient(reload, 'b')).scrimDirection(issued), '');
+    for (const change of [{ teamBId: 'c' }, { teamBId: 'b' }, { rated: true }, { gift: true },
+        { games: [gift] }, { pendingGames: true }, { provisional: true }, { status: 'active' }]) {
+        assert.equal(restored.directionInfo({ ...issued, ...change }), null);
+    }
+});
+
+test('manual unknown suppresses evidence until cleared and manual marks stay with the team and opponent', async () => {
+    const { reload, get, set } = installation();
+    set('challenges-v1', { m: { from: 'a', to: 'b' } });
+    const client = await directionClient(reload);
+    client.setManualDirection(match, 'Unknown');
+    assert.deepEqual(get('manual-direction-v1:a').m, { source: 'manual', direction: 'Unknown', opponent: 'b' });
+    const restored = await directionClient(reload);
+    assert.equal(restored.scrimDirection(match), '');
+    assert.equal(restored.directionInfo(match).source, 'Manual override');
+    restored.setManualDirection(match, null);
+    assert.equal(restored.directionInfo(match).source, 'Quick Challenge');
+    const manual = { ...match, id: issueId };
+    restored.setManualDirection(manual, 'Incoming');
+    restored.importOutgoing(outgoingJSON(issueId));
+    assert.equal(restored.scrimDirection(manual), 'Incoming');
+    restored.setManualDirection(manual, null);
+    assert.equal(restored.scrimDirection(manual), 'Outgoing');
+    const unscheduled = { ...match, id: 'unscheduled', triggeredBy: 'unrated' };
+    assert.equal(restored.directionInfo(unscheduled).direction, 'Unknown');
+    restored.setManualDirection(unscheduled, 'Outgoing');
+    assert.equal((await directionClient(reload)).scrimDirection({ ...unscheduled, teamAId: 'b', teamBId: 'a' }), 'Outgoing');
+    assert.equal(restored.scrimDirection({ ...unscheduled, teamBId: 'c' }), '');
+    assert.equal((await directionClient(reload, 'b')).scrimDirection(unscheduled), '');
+    assert.throws(() => restored.setManualDirection(match, 'auto'));
+    assert.throws(() => restored.setManualDirection({ ...match, rated: true }, 'Incoming'));
+});
+
+test('marker dialog imports locally and edits only expanded matches while retaining mixed counts and scores', async t => {
+    const original = { ...document };
+    const fetch = window.fetch;
+    t.after(() => { Object.assign(document, original); delete document.body; window.fetch = fetch; });
+    const requests = [];
+    window.fetch = (...args) => { requests.push(args); return fetch(...args); };
+    const client = await directionClient(installation().reload);
+    const rows = [issueId, secondId, 'other'].map(id => {
+        client.harvest({ ...match, id, scoreA: 5, scoreB: 2 });
+        client.matchScores.set(id, { a: 5, b: 2 });
+        return nativeRow(id, 'a', 'b', '5-2');
+    });
+    const marker = i => rows[i].querySelector('[data-fpt-direction]');
+    let input, dialog;
+    document.body = new Element();
+    document.createElement = tag => {
+        const el = new Element();
+        if (tag === 'dialog') el.showModal = () => { dialog = el; };
+        if (tag === 'input') el.click = () => { input = el; };
+        return el;
+    };
+    document.querySelectorAll = selector => rows.map(r => r.querySelector(selector)).filter(Boolean);
+    const click = el => el.click({ currentTarget: el, preventDefault() {}, stopPropagation() {} });
+    const buttons = el => el instanceof Element ? [el, ...el.children.flatMap(buttons)] : [];
+    const find = label => buttons(dialog).find(el => el.textContent === label && el.click);
+    client.enhanceMatchList({ children: rows });
+    requests.length = 0;
+    assert.equal(marker(0).textContent, '?3');
+    click(marker(0));
+    assert.equal(find('Incoming'), undefined);
+    click(find('Import local JSON'));
+    input.files = [{ text: async () => outgoingJSON(issueId, issueId) }];
+    await input.change();
+    assert.match(dialog.textContent, /Added 1 new/);
+    assert.ok(!dialog.textContent.includes(issueId));
+    assert.equal(marker(0).textContent, '↗1 ?2');
+    const badge = rows[0].querySelector('[data-fpt-run]');
+    click(badge);
+    click(marker(1));
+    click(find('Incoming'));
+    assert.equal(marker(1).textContent, '↙');
+    assert.match(dialog.textContent, /Incoming · Manual override/);
+    assert.equal(rows[0].children[2].textContent, '5-2');
+    assert.equal(marker(2).textContent, '?');
+    click(badge);
+    assert.equal(marker(0).textContent, '↗1 ↙1 ?1');
+    assert.equal(rows[0].children[2].textContent, '15-6');
+    assert.equal(rows[0].getAttribute('data-fpt-result'), 'win');
+    assert.deepEqual(requests, []);
+});
+
+test('native and injected histories exclude only confirmed event series even with folding disabled', async () => {
+    f.injectStyle();
+    const client = installation().reload();
+    client.settings.foldRuns = false;
+    const ordinary = { winnerSide: 'b', gameMode: 'Economy' };
+    const unknown = { winnerSide: 'b' };
+    const matches = [
+        { id: 'event', games: [gift, gift] },
+        { id: 'explicit', isGiftRun: true },
+        { id: 'regular', games: [ordinary, ordinary] },
+        { id: 'unknown', games: [unknown, unknown] },
+        { id: 'mixed', games: [gift, ordinary] },
+        { id: 'partial', games: [gift] },
+        { id: 'uncertain', games: [gift, unknown] },
+        { id: 'contrary', isGiftRun: true, games: [gift, ordinary] },
+        { id: 'map-only', mapNames: ['snowdrift'] },
+        { id: 'zero', gift: true },
+    ].map(m => ({ ...match, rated: true, scoreA: 1, scoreB: 1, ...m }));
+    const original = structuredClone(matches);
+    const rows = matches.map(m => nativeRow(m.id, 'b', 'a', '1-1'));
+    for (const m of matches) {
+        client.harvest(m);
+        if (m.games) {
+            replies.set(hashes.matchGames, m.games);
+            await client.getMatchGames(m);
+        } else client.matchScores.set(m.id, { a: 0, b: 0, gift: true });
+    }
+    replies.delete(hashes.matchGames);
+    const list = { children: rows };
+    const visible = () => rows.filter(row => !row.hasAttribute('data-fpt-gift'));
+    for (let i = 0; i < 2; i++) {
+        client.enhanceMatchList(list);
+        assert.deepEqual(visible(), rows.slice(2));
+        assert.deepEqual(client.visibleHistory(matches), matches.slice(2));
+        assert.equal(rows[4].children[2].textContent, '1-1');
+        assert.equal(rows[4].querySelector('[data-fpt-official]').textContent, '1-0 eligible');
+        assert.equal(rows[6].querySelector('[data-fpt-official]').textContent, 'All modes');
+        assert.ok(rows.every(r => !r.hasAttribute('data-fpt-fold')));
+    }
+    assert.deepEqual(matches, original);
+    assert.equal(list.children.length, matches.length);
+    assert.match(document.head.textContent, /data-fpt-gift="hidden"[^}]*display: none !important/);
+});
+
+test('delayed map evidence repaints rated histories, follows recycled IDs and clears on route teardown', async () => {
+    const location = { pathname: '/team/a', search: '' };
+    const row = nativeRow('late', 'a', 'b', '1-0');
+    const list = new Element();
+    list.isConnected = true;
+    list.append(row);
+    row.parentElement = list;
+    list.querySelectorAll = () => [];
+    let mutate, disconnected = false;
+    const client = installation().reload(location, {
+        document: { ...document, querySelector: () => ({ querySelectorAll: () => [row] }) },
+        requestAnimationFrame: fn => fn(),
+        MutationObserver: class {
+            constructor(fn) { mutate = fn; }
+            observe() {}
+            disconnect() { disconnected = true; }
+        },
+    });
+    client.settings.foldRuns = false;
+    const m = { ...match, rated: true, id: 'late', scoreA: 1, scoreB: 0 };
+    client.harvest(m);
+    const hidden = () => row.hasAttribute('data-fpt-gift');
+    replies.set(hashes.mapsPool, []);
+    replies.set(hashes.matchGames, [{ mapName: 'delayed-file', winnerSide: 'a' }]);
+    files.set('delayed-file', tinsel);
+    client.scanMatchLists();
+    assert.equal(hidden(), false);
+    assert.deepEqual(client.visibleHistory([m]), [m]);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(client.net.matchGames, 1);
+    assert.equal(hidden(), true);
+    assert.deepEqual(client.visibleHistory([m]), []);
+    replies.delete(hashes.matchGames);
+    location.pathname = '/matches';
+    client.scanMatchLists();
+    row.setAttribute('href', '/match/unknown');
+    mutate();
+    assert.equal(hidden(), false);
+    row.setAttribute('href', '/match/late');
+    row.children[2] = { textContent: '2-1' };
+    mutate();
+    assert.equal(hidden(), false);
+    row.children[2].textContent = '1-0';
+    mutate();
+    assert.equal(hidden(), true);
+    row.className = '';
+    mutate();
+    assert.equal(hidden(), false);
+    row.className = nativeRow('late', 'a', 'b', '1-0').className;
+    mutate();
+    assert.equal(hidden(), true);
+    location.pathname = '/ladder';
+    client.scanMatchLists();
+    assert.equal(disconnected, true);
+    assert.equal(hidden(), false);
+    mutate();
+    assert.equal(hidden(), false);
+});
+
+test('late event hydration dissolves an expanded run and survives a new collapse', () => {
+    const client = installation().reload();
+    const rows = ['first', 'middle', 'last'].map(id => {
+        client.harvest({ ...match, id, scoreA: 1, scoreB: 0 });
+        client.matchScores.set(id, { a: 1, b: 0 });
+        return nativeRow(id, 'a', 'b', '1-0');
+    });
+    const paint = () => client.enhanceMatchList({ children: rows });
+    paint();
+    const badge = rows[0].querySelector('[data-fpt-run]');
+    const toggle = () => badge.click({ currentTarget: badge, preventDefault() {}, stopPropagation() {} });
+    toggle();
+    client.harvest({ ...match, id: 'middle', games: [gift] });
+    paint();
+    assert.equal(rows[1].hasAttribute('data-fpt-gift'), true);
+    assert.equal(rows[1].hasAttribute('data-fpt-fold'), false);
+    toggle();
+    assert.equal(rows[0].children[2].textContent, '2-0');
+    assert.equal(rows[1].hasAttribute('data-fpt-gift'), true);
+    toggle();
+    assert.equal(rows[1].hasAttribute('data-fpt-gift'), true);
+    assert.equal(rows[2].hasAttribute('data-fpt-fold'), false);
+});
+
+test('injected history can recover from an empty filtered page when ordinary details arrive', async () => {
+    const client = installation().reload();
+    const m = { ...match, id: 'hydrate', scoreA: 1, scoreB: 1, isGiftRun: true };
+    const page = [m];
+    client.harvest(m);
+    assert.deepEqual(client.visibleHistory(page), []);
+    replies.set(hashes.matchGames, [gift, { gameMode: 'Economy', winnerSide: 'b' }]);
+    await client.getMatchGames(m);
+    replies.delete(hashes.matchGames);
+    assert.deepEqual(client.visibleHistory(page), [m]);
+    const score = client.historyScore(m);
+    assert.deepEqual([score.a, score.b], [0, 1]);
+    const reversed = client.historyScore({ ...m, teamAId: 'b', teamBId: 'a' });
+    assert.deepEqual([reversed.a, reversed.b], [1, 0]);
+    const row = nativeRow(m.id, 'a', 'b', '2-0');
+    client.enhanceMatchList({ children: [row] });
+    assert.equal(row.hasAttribute('data-fpt-gift'), false);
+    assert.equal(row.children[2].textContent, '2-0');
+    assert.equal(row.querySelector('[data-fpt-official]').textContent, 'All modes');
 });
